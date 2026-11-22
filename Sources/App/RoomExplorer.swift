@@ -23,6 +23,7 @@ struct RoomExplorer: View {
     @State private var error: String?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var mqtt: MQTTSession
     init(room: SavedRoom, url: URL) {
         self.room = room; self.url = url
         _inventory = StateObject(wrappedValue: EquipmentRoomModel(roomID: room.id))
@@ -89,6 +90,10 @@ struct RoomExplorer: View {
             }
             .task(id: inventory.demoDeviceID) {
                 if scenePhase == .active { await inventory.runDemo(id: inventory.demoDeviceID) }
+            }
+            .task(id: inventory.devices) { await mqtt.refreshTopics() }
+            .onReceive(mqtt.readingsUpdated) { id in
+                Task { await inventory.receiveUpdate(id: id) }
             }
             .onChange(of: scenePhase) { _, phase in if phase != .active { inventory.stopDemo() } }
             .sheet(item: $editor) { EquipmentEditor(inventory: inventory, device: $0) }
@@ -330,11 +335,11 @@ struct EquipmentCard: Equatable {
             let formattedValue = reading.value.formatted(.number.precision(.fractionLength(0...1)))
             value = reading.unit.isEmpty ? formattedValue : "\(formattedValue) \(reading.unit)"
             let time = reading.date.formatted(date: .omitted, time: .standard)
-            let provenance = reading.source == "simulated" ? "SIMULATED" : nil
+            let provenance = reading.source.uppercased()
             let condition = alarm ? "ALARM" : reading.isFresh(at: now) ? nil : "STALE"
             status = [condition, provenance, time].compactMap { $0 }.joined(separator: " · ")
         } else {
-            value = "No readings"
+            value = device.mqttTopic == nil ? "No readings" : "Waiting for MQTT"
             status = device.kind.rawValue
         }
     }

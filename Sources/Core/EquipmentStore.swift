@@ -1,7 +1,7 @@
 import Foundation
 import CSQLite
 
-/// Serializes SQLite access from equipment changes and locally generated readings.
+/// Serializes SQLite access from equipment changes and readings.
 public actor EquipmentStore {
     private var database: OpaquePointer?
     public init(url: URL) throws {
@@ -58,6 +58,10 @@ public actor EquipmentStore {
     public func devices(roomID: UUID) throws -> [Equipment] {
         try query("SELECT json FROM devices WHERE room_id=? ORDER BY id", [roomID.uuidString])
     }
+    public func mqttDevices() throws -> [Equipment] {
+        let devices: [Equipment] = try query("SELECT json FROM devices", [])
+        return devices.filter { $0.mqttTopic != nil }
+    }
     public func save(_ device: Equipment) throws {
         let value = try device.validated()
         try execute("INSERT INTO devices(id,room_id,json) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET room_id=excluded.room_id,json=excluded.json", [value.id.uuidString, value.roomID.uuidString, try json(value)])
@@ -70,11 +74,11 @@ public actor EquipmentStore {
             for reading in readings {
                 try execute("INSERT OR IGNORE INTO readings(id,device_id,timestamp,json) VALUES(?,?,?,?)", [reading.id, deviceID.uuidString, String(reading.timestamp), try json(reading)])
             }
-            try execute("DELETE FROM readings WHERE device_id=? AND id NOT IN (SELECT id FROM readings WHERE device_id=? ORDER BY timestamp DESC LIMIT 2000)", [deviceID.uuidString, deviceID.uuidString])
+            try execute("DELETE FROM readings WHERE device_id=? AND id NOT IN (SELECT id FROM readings WHERE device_id=? ORDER BY timestamp DESC, rowid DESC LIMIT 2000)", [deviceID.uuidString, deviceID.uuidString])
             try execute("COMMIT")
         } catch { try? execute("ROLLBACK"); throw error }
     }
     public func readings(deviceID: UUID) throws -> [TelemetryReading] {
-        try query("SELECT json FROM readings WHERE device_id=? ORDER BY timestamp DESC LIMIT 500", [deviceID.uuidString])
+        try query("SELECT json FROM readings WHERE device_id=? ORDER BY timestamp DESC, rowid DESC LIMIT 500", [deviceID.uuidString])
     }
 }

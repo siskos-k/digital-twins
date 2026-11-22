@@ -6,6 +6,8 @@ import Security
 
 @main
 struct DigitalTwinsApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var mqtt = MQTTSession(store: try? LocalEquipmentDatabase.result.get())
     init() {
         // Retire this app's old Mac collector settings and token.
         UserDefaults.standard.removeObject(forKey: "collectorURL")
@@ -13,7 +15,13 @@ struct DigitalTwinsApp: App {
                        kSecAttrService as String: "personal.ntua.DigitalTwins.collector",
                        kSecAttrAccount as String: "api-token"] as CFDictionary)
     }
-    var body: some Scene { WindowGroup { LibraryView() } }
+    var body: some Scene {
+        WindowGroup {
+            LibraryView()
+                .environmentObject(mqtt)
+                .onChange(of: scenePhase, initial: true) { _, phase in mqtt.setForeground(phase != .background) }
+        }
+    }
 }
 
 @MainActor
@@ -34,6 +42,8 @@ final class LibraryModel: ObservableObject {
 
 struct LibraryView: View {
     @StateObject private var library = LibraryModel()
+    @EnvironmentObject private var mqtt: MQTTSession
+    @State private var mqttSettings = false
     @State private var creatingSample = false
     @State private var scanning = false
     @State private var requestingPermission = false
@@ -71,6 +81,7 @@ struct LibraryView: View {
                                 catch { library.error = error.localizedDescription }
                             }
                         }.disabled(creatingSample)
+                        Button("MQTT Settings", systemImage: "sensor") { mqttSettings = true }
                     } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Room options").accessibilityIdentifier("roomOptions")
                 }
             }
@@ -87,6 +98,7 @@ struct LibraryView: View {
             .fullScreenCover(isPresented: $scanning, onDismiss: library.reload) {
                 ScanFlow(library: library)
             }
+            .sheet(isPresented: $mqttSettings) { MQTTSettingsView(session: mqtt) }
             .alert("Unable to continue", isPresented: Binding(get: { library.error != nil }, set: { if !$0 { library.error = nil } })) {
                 if AVCaptureDevice.authorizationStatus(for: .video) == .denied {
                     Button("Open Settings") { if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) } }

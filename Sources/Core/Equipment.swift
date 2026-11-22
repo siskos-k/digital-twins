@@ -44,6 +44,7 @@ public struct Equipment: Codable, Identifiable, Equatable {
     public var model: String
     public var notes: String
     public var temperatureAlarmCelsius: Double?
+    public var mqttTopic: String?
     public init(id: UUID = UUID(), roomID: UUID, name: String = "", kind: EquipmentKind = .environment,
                 position: RoomPosition, manufacturer: String = "", model: String = "", notes: String = "") {
         self.id = id; self.roomID = roomID; self.name = name; self.kind = kind; self.position = position
@@ -56,6 +57,14 @@ public struct Equipment: Codable, Identifiable, Equatable {
         guard [position.x, position.y, position.z].allSatisfy({ $0.isFinite }) else { throw EquipmentError.invalid("Equipment position is invalid.") }
         if let temperatureAlarmCelsius, !temperatureAlarmCelsius.isFinite {
             throw EquipmentError.invalid("Enter a valid temperature limit.")
+        }
+        if let topic = mqttTopic?.trimmingCharacters(in: .whitespacesAndNewlines), !topic.isEmpty {
+            guard topic.utf8.count <= 512, !topic.contains("#"), !topic.contains("+"), !topic.utf8.contains(0) else {
+                throw EquipmentError.invalid("Enter an exact MQTT topic without wildcards (up to 512 bytes).")
+            }
+            result.mqttTopic = topic
+        } else {
+            result.mqttTopic = nil
         }
         return result
     }
@@ -91,12 +100,13 @@ public struct TelemetryReading: Codable, Identifiable, Equatable {
     public let unit: String
     public let timestamp: Double
     public let source: String
+    public let topic: String?
     public var date: Date { Date(timeIntervalSince1970: timestamp) }
     public func isFresh(at now: Date) -> Bool {
         (-5...60).contains(now.timeIntervalSince(date))
     }
-    public init(id: String, deviceID: UUID, metric: String, value: Double, unit: String, timestamp: Double, source: String) {
+    public init(id: String, deviceID: UUID, metric: String, value: Double, unit: String, timestamp: Double, source: String, topic: String? = nil) {
         self.id = id; self.deviceID = deviceID; self.metric = metric; self.value = value; self.unit = unit
-        self.timestamp = timestamp; self.source = source
+        self.timestamp = timestamp; self.source = source; self.topic = topic
     }
 }

@@ -2,28 +2,40 @@ import SwiftUI
 import Charts
 import RoomTwinCore
 
+enum LocalEquipmentDatabase {
+    static let result = Result {
+        let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                               appropriateFor: nil, create: true)
+        return try EquipmentStore(url: root.appendingPathComponent("equipment.sqlite"))
+    }
+}
+
 @MainActor
 final class EquipmentRoomModel: ObservableObject {
     @Published private(set) var devices: [Equipment] = []
     @Published private(set) var latestReadings: [UUID: [TelemetryReading]] = [:]
+    @Published private(set) var historyRevisions: [UUID: Int] = [:]
     @Published private(set) var demoDeviceID: UUID?
     @Published var error: String?
     private var store: EquipmentStore?
     let roomID: UUID
     init(roomID: UUID) {
         self.roomID = roomID
-        do {
-            let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            store = try EquipmentStore(url: root.appendingPathComponent("equipment.sqlite"))
-        } catch { self.error = error.localizedDescription }
+        do { store = try LocalEquipmentDatabase.result.get() }
+        catch { self.error = error.localizedDescription }
     }
     func load() async {
         guard let store else { return }
         do {
+            let previous = Dictionary(uniqueKeysWithValues: devices.map { ($0.id, $0) })
             devices = try await store.devices(roomID: roomID)
             let ids = Set(devices.map(\.id))
             latestReadings = latestReadings.filter { ids.contains($0.key) }
-            for id in ids where latestReadings[id] == nil { try await refreshLatest(id: id) }
+            historyRevisions = historyRevisions.filter { ids.contains($0.key) }
+            for device in devices where latestReadings[device.id] == nil || previous[device.id]?.mqttTopic != device.mqttTopic {
+                if demoDeviceID == device.id && device.mqttTopic != nil { stopDemo() }
+                try await refreshLatest(id: device.id)
+            }
         } catch { self.error = error.localizedDescription }
     }
     func save(_ device: Equipment) async -> Bool {
@@ -44,7 +56,8 @@ final class EquipmentRoomModel: ObservableObject {
     func stopDemo() { demoDeviceID = nil }
     func runDemo(id: UUID?) async {
         guard let id, let store else { return }
-        while !Task.isCancelled, demoDeviceID == id, let device = devices.first(where: { $0.id == id }) {
+        while !Task.isCancelled, demoDeviceID == id,
+              let device = devices.first(where: { $0.id == id }), device.mqttTopic == nil {
             do {
                 try await store.cache(DemoTelemetry.readings(for: device), for: id)
                 try await refreshLatest(id: id)
@@ -58,12 +71,23 @@ final class EquipmentRoomModel: ObservableObject {
             }
         }
     }
+    func receiveUpdate(id: UUID) async {
+        guard devices.contains(where: { $0.id == id }) else { return }
+        do { try await refreshLatest(id: id) }
+        catch { self.error = error.localizedDescription }
+    }
     private func refreshLatest(id: UUID) async throws {
         let history = try await readings(id: id)
-        guard devices.contains(where: { $0.id == id }) else { return }
+        guard let device = devices.first(where: { $0.id == id }) else { return }
         var latest: [String: TelemetryReading] = [:]
-        for reading in history where latest[reading.metric] == nil { latest[reading.metric] = reading }
-        latestReadings[id] = latest.values.sorted { $0.metric < $1.metric }
+        for reading in history where latest[reading.metric] == nil {
+            let activeSource = device.mqttTopic == nil ? reading.source == "simulated"
+                : reading.source == "mqtt" && reading.topic == device.mqttTopic
+            if activeSource { latest[reading.metric] = reading }
+        }
+        let current = latest.values.sorted { $0.metric < $1.metric }
+        if latestReadings[id] != current { latestReadings[id] = current }
+        historyRevisions[id, default: 0] += 1
     }
     func readings(id: UUID) async throws -> [TelemetryReading] {
         guard let store else { throw EquipmentError.invalid("Equipment database is unavailable.") }
@@ -78,12 +102,14 @@ struct EquipmentEditor: View {
     @State private var saving = false
     @State private var alarmEnabled: Bool
     @State private var alarmLimitText: String
+    @State private var topic: String
 
     init(inventory: EquipmentRoomModel, device: Equipment) {
         self.inventory = inventory
         _device = State(initialValue: device)
         _alarmEnabled = State(initialValue: device.temperatureAlarmCelsius != nil)
         _alarmLimitText = State(initialValue: (device.temperatureAlarmCelsius ?? 28).formatted(.number.grouping(.never)))
+        _topic = State(initialValue: device.mqttTopic ?? "")
     }
 
     private var alarmLimit: Double? {
@@ -114,6 +140,12 @@ struct EquipmentEditor: View {
                         if alarmLimit == nil { Text("Enter a temperature in °C.").foregroundStyle(.red) }
                     }
                 }
+                Section {
+                    TextField("MQTT topic", text: $topic)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                } footer: {
+                    Text("Use the sensor’s exact topic, or leave it blank for demo readings.")
+                }
                 if let error = inventory.error { Text(error).foregroundStyle(.red) }
             }
             .navigationTitle("Equipment").navigationBarTitleDisplayMode(.inline)
@@ -122,6 +154,7 @@ struct EquipmentEditor: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(saving ? "Saving…" : "Save") {
                         device.temperatureAlarmCelsius = alarmEnabled ? alarmLimit : nil
+                        device.mqttTopic = topic
                         saving = true
                         Task { @MainActor in if await inventory.save(device) { dismiss() }; saving = false }
                     }.disabled(saving || (alarmEnabled && alarmLimit == nil) || device.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -173,11 +206,15 @@ struct EquipmentDetail: View {
                             }
                         }
                     }
-                    Section("Local demo readings") {
-                        Button(simulating ? "Stop demo readings" : "Start demo readings") { inventory.toggleDemo(id: id) }
-                        Text("Simulated readings update the 3D card while you explore this room.").font(.footnote).foregroundStyle(.secondary)
-                        if latest.contains(where: { $0.source == "simulated" }) {
-                            Text("SIMULATED · saved on this iPhone").font(.footnote).foregroundStyle(.secondary)
+                    Section(device.mqttTopic == nil ? "Local demo readings" : "MQTT readings") {
+                        if let topic = device.mqttTopic {
+                            Text(topic).font(.footnote.monospaced()).foregroundStyle(.secondary)
+                        } else {
+                            Button(simulating ? "Stop demo readings" : "Start demo readings") { inventory.toggleDemo(id: id) }
+                            Text("Simulated readings update the 3D card while you explore this room.").font(.footnote).foregroundStyle(.secondary)
+                            if !latest.isEmpty {
+                                Text("SIMULATED · saved on this iPhone").font(.footnote).foregroundStyle(.secondary)
+                            }
                         }
                         if latest.isEmpty { Text("No readings yet").foregroundStyle(.secondary) }
                         ForEach(latest) { reading in
@@ -188,7 +225,7 @@ struct EquipmentDetail: View {
                                     Text("\(reading.value, specifier: "%.2f") \(reading.unit)").monospacedDigit()
                                 }
                                 TimelineView(.periodic(from: .now, by: 5)) { context in
-                                    Text("\(reading.source == "simulated" ? "SIMULATED · " : "")\(reading.date.formatted())\(reading.isFresh(at: context.date) ? "" : " · Stale")")
+                                    Text("\(reading.source.uppercased()) · \(reading.date.formatted())\(reading.isFresh(at: context.date) ? "" : " · Stale")")
                                         .font(.caption).foregroundStyle(reading.source == "simulated" ? .orange : .secondary)
                                 }
                             }
@@ -201,7 +238,9 @@ struct EquipmentDetail: View {
                             Chart(readings.filter { $0.metric == selectedMetric }.sorted { $0.timestamp < $1.timestamp }) {
                                 LineMark(x: .value("Time", $0.date), y: .value($0.unit, $0.value), series: .value("Source", $0.source))
                             }.frame(height: 180)
-                            Text("Demo generation stops when you leave the room or the app goes into the background.").font(.caption).foregroundStyle(.secondary)
+                            if device.mqttTopic == nil {
+                                Text("Demo generation stops when you leave the room or the app goes into the background.").font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
                     Section { Button("Delete equipment", role: .destructive) { confirmDelete = true } }
@@ -215,7 +254,7 @@ struct EquipmentDetail: View {
             .confirmationDialog("Delete this equipment and its cached readings?", isPresented: $confirmDelete, titleVisibility: .visible) {
                 Button("Delete", role: .destructive) { if let device { Task { if await inventory.delete(device) { dismiss() } } } }
             }
-            .task(id: latest) {
+            .task(id: inventory.historyRevisions[id]) {
                 do {
                     let history = try await inventory.readings(id: id)
                     guard !Task.isCancelled else { return }
