@@ -4,7 +4,9 @@ import RoomTwinCore
 
 @MainActor
 final class EquipmentRoomModel: ObservableObject {
-    @Published var devices: [Equipment] = []
+    @Published private(set) var devices: [Equipment] = []
+    @Published private(set) var latestReadings: [UUID: [TelemetryReading]] = [:]
+    @Published private(set) var demoDeviceID: UUID?
     @Published var error: String?
     private var store: EquipmentStore?
     let roomID: UUID
@@ -17,8 +19,12 @@ final class EquipmentRoomModel: ObservableObject {
     }
     func load() async {
         guard let store else { return }
-        do { devices = try await store.devices(roomID: roomID) }
-        catch { self.error = error.localizedDescription }
+        do {
+            devices = try await store.devices(roomID: roomID)
+            let ids = Set(devices.map(\.id))
+            latestReadings = latestReadings.filter { ids.contains($0.key) }
+            for id in ids where latestReadings[id] == nil { try await refreshLatest(id: id) }
+        } catch { self.error = error.localizedDescription }
     }
     func save(_ device: Equipment) async -> Bool {
         guard let store else { error = "Equipment database is unavailable."; return false }
@@ -27,12 +33,37 @@ final class EquipmentRoomModel: ObservableObject {
     }
     func delete(_ device: Equipment) async -> Bool {
         guard let store else { return false }
+        if demoDeviceID == device.id { stopDemo() }
         do { try await store.delete(id: device.id); await load(); return true }
         catch { self.error = error.localizedDescription; return false }
     }
-    func cache(_ readings: [TelemetryReading], id: UUID) async throws {
-        guard let store else { throw EquipmentError.invalid("Equipment database is unavailable.") }
-        try await store.cache(readings, for: id)
+    func toggleDemo(id: UUID) {
+        error = nil
+        demoDeviceID = demoDeviceID == id ? nil : id
+    }
+    func stopDemo() { demoDeviceID = nil }
+    func runDemo(id: UUID?) async {
+        guard let id, let store else { return }
+        while !Task.isCancelled, demoDeviceID == id, let device = devices.first(where: { $0.id == id }) {
+            do {
+                try await store.cache(DemoTelemetry.readings(for: device), for: id)
+                try await refreshLatest(id: id)
+                try await Task.sleep(for: .seconds(2))
+            } catch is CancellationError {
+                return
+            } catch {
+                if demoDeviceID == id { stopDemo() }
+                self.error = error.localizedDescription
+                return
+            }
+        }
+    }
+    private func refreshLatest(id: UUID) async throws {
+        let history = try await readings(id: id)
+        guard devices.contains(where: { $0.id == id }) else { return }
+        var latest: [String: TelemetryReading] = [:]
+        for reading in history where latest[reading.metric] == nil { latest[reading.metric] = reading }
+        latestReadings[id] = latest.values.sorted { $0.metric < $1.metric }
     }
     func readings(id: UUID) async throws -> [TelemetryReading] {
         guard let store else { throw EquipmentError.invalid("Equipment database is unavailable.") }
@@ -81,16 +112,13 @@ struct EquipmentDetail: View {
     let move: (Equipment) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var readings: [TelemetryReading] = []
-    @State private var status = "Stored on this iPhone"
-    @Environment(\.scenePhase) private var scenePhase
+    @State private var historyError: String?
     @State private var editing: Equipment?
     @State private var confirmDelete = false
-    @State private var simulating = false
     @State private var selectedMetric = ""
     private var device: Equipment? { inventory.devices.first { $0.id == id } }
-    private var latest: [TelemetryReading] {
-        Dictionary(grouping: readings, by: \.metric).values.compactMap { $0.max { $0.timestamp < $1.timestamp } }.sorted { $0.metric < $1.metric }
-    }
+    private var latest: [TelemetryReading] { inventory.latestReadings[id] ?? [] }
+    private var simulating: Bool { inventory.demoDeviceID == id }
     var body: some View {
         NavigationStack {
             List {
@@ -103,9 +131,11 @@ struct EquipmentDetail: View {
                         Button("Move marker") { move(device); dismiss() }
                     }
                     Section("Local demo readings") {
-                        Button(simulating ? "Stop demo readings" : "Start demo readings") { simulating.toggle() }
-                        Text("Generated on this iPhone for demonstration. These are not measurements from a physical device.").font(.footnote).foregroundStyle(.secondary)
-                        Text(status).font(.footnote).foregroundStyle(.secondary)
+                        Button(simulating ? "Stop demo readings" : "Start demo readings") { inventory.toggleDemo(id: id) }
+                        Text("Simulated readings update the 3D card while you explore this room.").font(.footnote).foregroundStyle(.secondary)
+                        if latest.contains(where: { $0.source == "simulated" }) {
+                            Text("SIMULATED · saved on this iPhone").font(.footnote).foregroundStyle(.secondary)
+                        }
                         if latest.isEmpty { Text("No readings yet").foregroundStyle(.secondary) }
                         ForEach(latest) { reading in
                             VStack(alignment: .leading) {
@@ -126,10 +156,11 @@ struct EquipmentDetail: View {
                             Chart(readings.filter { $0.metric == selectedMetric }.sorted { $0.timestamp < $1.timestamp }) {
                                 LineMark(x: .value("Time", $0.date), y: .value($0.unit, $0.value), series: .value("Source", $0.source))
                             }.frame(height: 180)
-                            Text("History is stored locally. Demo generation stops when this screen closes or the app leaves the foreground.").font(.caption).foregroundStyle(.secondary)
+                            Text("Demo generation stops when you leave the room or the app goes into the background.").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     Section { Button("Delete equipment", role: .destructive) { confirmDelete = true } }
+                    if let historyError { Text(historyError).foregroundStyle(.red) }
                     if let error = inventory.error { Text(error).foregroundStyle(.red) }
                 }
             }
@@ -139,23 +170,17 @@ struct EquipmentDetail: View {
             .confirmationDialog("Delete this equipment and its cached readings?", isPresented: $confirmDelete, titleVisibility: .visible) {
                 Button("Delete", role: .destructive) { if let device { Task { if await inventory.delete(device) { dismiss() } } } }
             }
-            .task {
-                do { readings = try await inventory.readings(id: id); chooseMetric() }
-                catch { status = error.localizedDescription }
-            }
-            .task(id: simulating) {
-                guard simulating else { return }
-                while !Task.isCancelled, scenePhase == .active, let device {
-                    do {
-                        try await inventory.cache(DemoTelemetry.readings(for: device), id: id)
-                        readings = try await inventory.readings(id: id); chooseMetric()
-                        status = "SIMULATED · saved on this iPhone"
-                        try await Task.sleep(for: .seconds(2))
-                    } catch is CancellationError { return }
-                    catch { status = error.localizedDescription; simulating = false; return }
+            .task(id: latest) {
+                do {
+                    let history = try await inventory.readings(id: id)
+                    guard !Task.isCancelled else { return }
+                    readings = history
+                    historyError = nil
+                    chooseMetric()
+                } catch {
+                    if !Task.isCancelled { historyError = error.localizedDescription }
                 }
             }
-            .onChange(of: scenePhase) { _, value in if value != .active { simulating = false } }
         }
     }
     private func chooseMetric() { if !readings.contains(where: { $0.metric == selectedMetric }) { selectedMetric = latest.first?.metric ?? "" } }

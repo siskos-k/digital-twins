@@ -35,6 +35,11 @@ final class RoomNavigationTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["No readings yet"].waitForExistence(timeout: 5))
         app.buttons["Start demo readings"].tap()
         XCTAssertTrue(app.staticTexts["SIMULATED · saved on this iPhone"].waitForExistence(timeout: 5))
+        app.buttons["Done"].tap()
+        let liveCard = XCTAttachment(screenshot: app.screenshot()); liveCard.name = "Live 3D equipment card"; liveCard.lifetime = .keepAlways
+        add(liveCard)
+        equipment.tap()
+        XCTAssertTrue(app.buttons["Stop demo readings"].waitForExistence(timeout: 5))
         app.buttons["Stop demo readings"].tap()
         XCTAssertTrue(app.buttons["Start demo readings"].exists)
         let demo = XCTAttachment(screenshot: app.screenshot()); demo.name = "On-device simulated readings"; demo.lifetime = .keepAlways

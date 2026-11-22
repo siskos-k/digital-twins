@@ -2,6 +2,7 @@ import SwiftUI
 import SceneKit
 import simd
 import RoomTwinCore
+import UIKit
 
 enum ExploreMode: String, CaseIterable { case orbit = "Overview", walk = "Walk inside" }
 
@@ -21,6 +22,7 @@ struct RoomExplorer: View {
     @State private var reset = UUID()
     @State private var error: String?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     init(room: SavedRoom, url: URL) {
         self.room = room; self.url = url
         _inventory = StateObject(wrappedValue: EquipmentRoomModel(roomID: room.id))
@@ -37,7 +39,7 @@ struct RoomExplorer: View {
                     else { Text(furnishingError ?? "Representative furniture · equipment sizes are illustrative").font(.caption).foregroundStyle(.secondary).padding(.horizontal).padding(.bottom, 8) }
                 }
                 ExplorerSurface(url: appearance == .furnished ? furnishedURL ?? url : url, mode: mode, appearance: appearance,
-                    placing: placing, devices: inventory.devices, reset: reset,
+                    placing: placing, devices: inventory.devices, latestReadings: inventory.latestReadings, reset: reset,
                     onPlace: { position, normal in
                         if var device = moving {
                             device.position = position; device.surfaceNormal = normal
@@ -50,7 +52,7 @@ struct RoomExplorer: View {
                     }, onSelect: { selected = $0 }, onError: { error = $0 })
                     .frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityLabel("Interactive 3D room").accessibilityIdentifier("roomScene")
                 VStack(spacing: 10) {
-                    Text(placing ? "Tap a surface to \(moving == nil ? "place equipment" : "move the marker")." : mode == .walk ? "Drag to look around. Tap the floor to move. Tap a marker for equipment." : "Drag to rotate. Pinch to zoom. Tap a marker for equipment.")
+                    Text(placing ? "Tap a surface to \(moving == nil ? "place equipment" : "move the marker")." : mode == .walk ? "Drag to look around. Tap the floor to move. Tap a card for details." : "Drag to rotate. Pinch to zoom. Tap a card for details.")
                         .font(.footnote).multilineTextAlignment(.center)
                     HStack {
                         Button(placing ? "Cancel placement" : "Add equipment", systemImage: placing ? "xmark" : "plus.circle") {
@@ -83,6 +85,10 @@ struct RoomExplorer: View {
                     furnishedURL = try await FurnishedRoomRenderer.shared.model(json: json)
                 } catch { furnishingError = "Showing scan geometry. Furniture unavailable: \(error.localizedDescription)" }
             }
+            .task(id: inventory.demoDeviceID) {
+                if scenePhase == .active { await inventory.runDemo(id: inventory.demoDeviceID) }
+            }
+            .onChange(of: scenePhase) { _, phase in if phase != .active { inventory.stopDemo() } }
             .sheet(item: $editor) { EquipmentEditor(inventory: inventory, device: $0) }
             .sheet(item: $selected) { device in
                 EquipmentDetail(id: device.id, inventory: inventory, move: { moving = $0; placing = true })
@@ -100,6 +106,7 @@ struct ExplorerSurface: UIViewRepresentable {
     let appearance: RoomAppearance
     let placing: Bool
     let devices: [Equipment]
+    let latestReadings: [UUID: [TelemetryReading]]
     let reset: UUID
     let onPlace: (RoomPosition, RoomPosition) -> Void
     let onSelect: (Equipment) -> Void
@@ -133,6 +140,7 @@ struct ExplorerSurface: UIViewRepresentable {
         uiView.allowsCameraControl = mode == .orbit && !placing
         if changed { coordinator.resetCamera() }
         coordinator.updateMarkers()
+        coordinator.updateCards()
     }
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: ExplorerSurface
@@ -143,6 +151,7 @@ struct ExplorerSurface: UIViewRepresentable {
         var yaw: Float = 0, pitch: Float = 0
         var shownDevices: [Equipment] = []
         var shownAppearance: RoomAppearance?
+        var cards: [UUID: (node: SCNNode, content: EquipmentCard?)] = [:]
         init(_ parent: ExplorerSurface) { self.parent = parent }
         func load(preservingCamera: Bool = false) throws {
             guard let view else { return }
@@ -168,6 +177,7 @@ struct ExplorerSurface: UIViewRepresentable {
             if let previousCamera { camera.simdTransform = previousCamera; view.pointOfView = camera }
             else { resetCamera() }
             shownAppearance = nil; updateMarkers()
+            updateCards()
         }
         func resetCamera() {
             guard let view else { return }
@@ -188,6 +198,7 @@ struct ExplorerSurface: UIViewRepresentable {
             guard shownDevices != parent.devices || shownAppearance != parent.appearance else { return }
             shownDevices = parent.devices; shownAppearance = parent.appearance
             markers.childNodes.forEach { $0.removeFromParentNode() }
+            cards.removeAll()
             for device in parent.devices {
                 let marker = SCNNode()
                 marker.name = device.id.uuidString
@@ -210,15 +221,23 @@ struct ExplorerSurface: UIViewRepresentable {
                 beacon.geometry?.firstMaterial?.diffuse.contents = UIColor.systemOrange
                 beacon.geometry?.firstMaterial?.emission.contents = UIColor.systemOrange.withAlphaComponent(0.4)
                 marker.addChildNode(beacon)
-                let label = SCNText(string: device.name, extrusionDepth: 0)
-                label.font = .systemFont(ofSize: 0.16, weight: .semibold); label.flatness = 0.2
-                label.firstMaterial?.diffuse.contents = UIColor.label
-                let text = SCNNode(geometry: label); text.position = SCNVector3(0.16, 0.3, 0)
-                text.constraints = [SCNBillboardConstraint()]
-                marker.addChildNode(text)
+                let card = SCNNode()
+                card.position = SCNVector3(0, 0.46, 0.12)
+                card.constraints = [SCNBillboardConstraint()]
+                marker.addChildNode(card)
+                cards[device.id] = (card, nil)
                 marker.enumerateChildNodes { node, _ in node.categoryBitMask = 4 }
                 marker.categoryBitMask = 4
                 markers.addChildNode(marker)
+            }
+        }
+        func updateCards() {
+            for device in parent.devices {
+                guard let card = cards[device.id] else { continue }
+                let content = EquipmentCard(device: device, readings: parent.latestReadings[device.id] ?? [])
+                guard card.content != content else { continue }
+                card.node.geometry = content.geometry()
+                cards[device.id] = (card.node, content)
             }
         }
         @objc func tap(_ gesture: UITapGestureRecognizer) {
@@ -280,5 +299,60 @@ struct ExplorerSurface: UIViewRepresentable {
             camera.eulerAngles = SCNVector3(pitch, yaw, 0)
             gesture.setTranslation(.zero, in: view)
         }
+    }
+}
+
+struct EquipmentCard: Equatable {
+    let name: String
+    let value: String
+    let status: String
+
+    init(device: Equipment, readings: [TelemetryReading]) {
+        name = device.name
+        let primaryMetric: String
+        switch device.kind {
+        case .power: primaryMetric = "power"
+        case .light: primaryMetric = "brightness"
+        case .occupancy: primaryMetric = "occupied"
+        case .airQuality: primaryMetric = "co2"
+        case .contact: primaryMetric = "open"
+        default: primaryMetric = "temperature"
+        }
+        let reading = readings.first { $0.metric == primaryMetric }
+            ?? readings.max { $0.timestamp < $1.timestamp }
+        if let reading {
+            let formattedValue = reading.value.formatted(.number.precision(.fractionLength(0...1)))
+            value = reading.unit.isEmpty ? formattedValue : "\(formattedValue) \(reading.unit)"
+            let time = reading.date.formatted(date: .omitted, time: .standard)
+            status = reading.source == "simulated" ? "\(time) · SIMULATED" : time
+        } else {
+            value = "No readings"
+            status = device.kind.rawValue
+        }
+    }
+
+    func geometry() -> SCNPlane {
+        let size = CGSize(width: 384, height: 176)
+        let image = UIGraphicsImageRenderer(size: size).image { _ in
+            UIColor(red: 0.07, green: 0.11, blue: 0.17, alpha: 0.97).setFill()
+            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 20).fill()
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingTail
+            func draw(_ text: String, y: CGFloat, font: UIFont, color: UIColor) {
+                (text as NSString).draw(in: CGRect(x: 20, y: y, width: 344, height: font.lineHeight + 2), withAttributes: [
+                    .font: font, .foregroundColor: color, .paragraphStyle: paragraph
+                ])
+            }
+            draw(name, y: 16, font: .systemFont(ofSize: 24, weight: .semibold), color: .white)
+            draw(value, y: 52, font: .monospacedDigitSystemFont(ofSize: 46, weight: .bold), color: .white)
+            draw(status, y: 123, font: .systemFont(ofSize: 22, weight: .medium), color: .systemTeal)
+        }
+        let plane = SCNPlane(width: 0.88, height: 0.40)
+        let material = SCNMaterial()
+        material.diffuse.contents = image
+        material.lightingModel = .constant
+        material.writesToDepthBuffer = false
+        plane.materials = [material]
+        return plane
     }
 }
