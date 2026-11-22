@@ -39,6 +39,16 @@ public struct RoomStore {
     public init(root: URL) { self.root = root }
     public func directory(for room: SavedRoom) -> URL { root.appendingPathComponent(room.id.uuidString, isDirectory: true) }
     public func modelURL(for room: SavedRoom) -> URL { directory(for: room).appendingPathComponent("model.usdz") }
+    public func loadHomeCatalog() throws -> HomeCatalog {
+        let url = root.appendingPathComponent("homes.json")
+        guard files.fileExists(atPath: url.path) else { return HomeCatalog() }
+        return try JSONDecoder().decode(HomeCatalog.self, from: Data(contentsOf: url))
+    }
+    public func saveHomeCatalog(_ catalog: HomeCatalog) throws {
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(catalog)
+        try data.write(to: root.appendingPathComponent("homes.json"), options: .atomic)
+    }
     public func list() throws -> [SavedRoom] {
         guard files.fileExists(atPath: root.path) else { return [] }
         return try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)

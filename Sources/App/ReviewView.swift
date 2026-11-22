@@ -5,20 +5,29 @@ import RoomTwinCore
 
 struct ReviewView: View {
     private let captured: CapturedRoom?
+    private let scanHomeID: UUID?
     @ObservedObject var library: LibraryModel
     @State private var saved: SavedRoom?
+    @AppStorage("roomAppearance") private var appearance = RoomAppearance.furnished
+    @State private var furnishedURL: URL?
+    @State private var furnishing = false
+    @State private var furnishingError: String?
     @State private var name = ""
     @State private var modelURL: URL?
     @State private var previewDirectory: URL?
     @State private var error: String?
     @State private var busy = false
+    @State private var exploring = false
     @State private var sharing: ShareItems?
-    init(captured: CapturedRoom, library: LibraryModel) {
-        self.captured = captured; self.library = library
+    @State private var pendingMove: RoomHomeMove?
+
+    private struct RoomHomeMove { let homeID: UUID? }
+    init(captured: CapturedRoom, library: LibraryModel, homeID: UUID? = nil) {
+        self.captured = captured; self.library = library; scanHomeID = homeID
         _name = State(initialValue: "Room \(Date().formatted(date: .abbreviated, time: .omitted))")
     }
     init(saved: SavedRoom, library: LibraryModel) {
-        captured = nil; self.library = library
+        captured = nil; scanHomeID = nil; self.library = library
         _saved = State(initialValue: saved); _name = State(initialValue: saved.name)
         _modelURL = State(initialValue: library.store.modelURL(for: saved))
     }
@@ -34,9 +43,17 @@ struct ReviewView: View {
             VStack(alignment: .leading, spacing: 20) {
                 Group {
                     if let modelURL {
-                        ModelViewer(url: modelURL, onError: { error = $0 })
+                        ModelViewer(url: appearance == .furnished ? furnishedURL ?? modelURL : modelURL, onError: { error = $0 })
+                            .id(appearance == .furnished ? furnishedURL ?? modelURL : modelURL)
                     } else { ProgressView("Preparing model…").frame(maxWidth: .infinity) }
                 }.frame(height: 300).background(Color(.secondarySystemBackground)).clipShape(RoundedRectangle(cornerRadius: 16))
+                Picker("Appearance", selection: $appearance) {
+                    ForEach(RoomAppearance.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).accessibilityIdentifier("reviewAppearance")
+                if appearance == .furnished {
+                    if furnishing { ProgressView("Preparing furniture…") }
+                    else { Text(furnishingError ?? "Representative furniture fitted to the scan; original dimensions are unchanged.").font(.caption).foregroundStyle(.secondary) }
+                }
                 Text("Drag to rotate · Pinch to zoom").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
                 if saved == nil {
                     TextField("Room name", text: $name).textFieldStyle(.roundedBorder).disabled(busy)
@@ -45,10 +62,22 @@ struct ReviewView: View {
                     } label: { Label(busy ? "Saving…" : "Save room", systemImage: "tray.and.arrow.down").frame(maxWidth: .infinity) }
                     .buttonStyle(.borderedProminent).controlSize(.large)
                     .disabled(busy || modelURL == nil || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                } else {
+                } else if let saved {
+                    Button { exploring = true } label: {
+                        Label("Explore room & equipment", systemImage: "figure.walk").frame(maxWidth: .infinity)
+                    }.buttonStyle(.borderedProminent).controlSize(.large)
                     Label("Saved on this iPhone", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    HStack {
+                        Label("Home", systemImage: "house")
+                        Spacer()
+                        Picker("Home", selection: homeSelection(for: saved)) {
+                            Text("Unassigned").tag(nil as UUID?)
+                            ForEach(library.catalog.homes) { home in Text(home.name).tag(Optional(home.id)) }
+                        }
+                        .labelsHidden()
+                        .accessibilityIdentifier("roomHome")
+                    }
                     Button {
-                        guard let saved else { return }
                         do { sharing = ShareItems(urls: try library.store.exportURLs(for: saved)) }
                         catch { self.error = error.localizedDescription }
                     } label: { Label("Export model and room data", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity) }
@@ -68,14 +97,51 @@ struct ReviewView: View {
         }
         .navigationTitle(saved?.name ?? "Review room")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await preparePreview() }
+        .task {
+            await preparePreview()
+            furnishing = true
+            defer { furnishing = false }
+            do {
+                let json: Data
+                if let captured { json = try JSONEncoder().encode(captured) }
+                else if let saved { json = try Data(contentsOf: library.store.directory(for: saved).appendingPathComponent("room.json")) }
+                else { return }
+                furnishedURL = try await FurnishedRoomRenderer.shared.model(json: json)
+            } catch { furnishingError = "Showing scan geometry. Furniture unavailable: \(error.localizedDescription)" }
+        }
         .onDisappear { cleanupPreview() }
+        .fullScreenCover(isPresented: $exploring) {
+            if let saved { RoomTour(room: saved, library: library) }
+        }
         .sheet(item: $sharing) { ShareSheet(urls: $0.urls, onError: { error = $0 }) }
+        .confirmationDialog("Move room and remove its doorway links?", isPresented: Binding(
+            get: { pendingMove != nil }, set: { if !$0 { pendingMove = nil } }
+        ), titleVisibility: .visible, presenting: pendingMove) { move in
+            if let saved {
+                Button("Move room", role: .destructive) { assign(saved, to: move.homeID) }
+            }
+        }
         .alert("Unable to complete action", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK", role: .cancel) { error = nil }
             if modelURL == nil { Button("Retry preview") { Task { await preparePreview() } } }
         } message: { Text(error ?? "") }
     }
+    private func homeSelection(for room: SavedRoom) -> Binding<UUID?> {
+        Binding(get: { library.catalog.homeID(for: room.id) }, set: { homeID in
+            guard homeID != library.catalog.homeID(for: room.id) else { return }
+            if library.catalog.connections(for: room.id).isEmpty {
+                assign(room, to: homeID)
+            } else {
+                pendingMove = RoomHomeMove(homeID: homeID)
+            }
+        })
+    }
+
+    private func assign(_ room: SavedRoom, to homeID: UUID?) {
+        do { try library.assign(room, to: homeID) }
+        catch { self.error = error.localizedDescription }
+    }
+
     @MainActor private func preparePreview() async {
         guard modelURL == nil, let captured else { return }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("DigitalTwins-\(UUID())", isDirectory: true)
@@ -112,16 +178,29 @@ struct ReviewView: View {
                         try FileManager.default.copyItem(at: modelURL, to: destination)
                     }
                 }.value
-                saved = room; self.modelURL = store.modelURL(for: room); library.reload()
+                saved = room
+                self.modelURL = store.modelURL(for: room)
                 cleanupPreview()
+                if let scanHomeID {
+                    do { try library.assign(room, to: scanHomeID) }
+                    catch { self.error = "Room saved in Unassigned rooms. \(error.localizedDescription)" }
+                }
+                library.reload()
             } catch { self.error = "Could not save this room: \(error.localizedDescription). You can try again." }
         }
     }
 }
 
 struct ModelViewer: UIViewRepresentable {
-    let url: URL
+    let loadScene: () throws -> SCNScene
     let onError: (String) -> Void
+    init(url: URL, onError: @escaping (String) -> Void) {
+        self.init(loadScene: { try SCNScene(url: url) }, onError: onError)
+    }
+    init(loadScene: @escaping () throws -> SCNScene, onError: @escaping (String) -> Void) {
+        self.loadScene = loadScene
+        self.onError = onError
+    }
     func makeUIView(context: Context) -> SCNView {
         let view = SCNView()
         view.backgroundColor = .secondarySystemBackground
@@ -129,7 +208,7 @@ struct ModelViewer: UIViewRepresentable {
         view.autoenablesDefaultLighting = true
         view.defaultCameraController.interactionMode = .orbitTurntable
         do {
-            let scene = try SCNScene(url: url)
+            let scene = try loadScene()
             view.scene = scene
             let bounds = scene.rootNode.boundingBox
             let centre = SCNVector3((bounds.min.x + bounds.max.x) / 2, (bounds.min.y + bounds.max.y) / 2, (bounds.min.z + bounds.max.z) / 2)
