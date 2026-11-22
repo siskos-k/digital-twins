@@ -59,7 +59,25 @@ final class EquipmentTests: XCTestCase {
         json["collectorEndpoint"] = "http://old-mac.local:8080"
         let old = try JSONDecoder().decode(Equipment.self, from: JSONSerialization.data(withJSONObject: json))
         XCTAssertNil(old.surfaceNormal)
+        XCTAssertNil(old.temperatureAlarmCelsius)
         device.surfaceNormal = .init(x: 0, y: 0, z: 1)
+        device.temperatureAlarmCelsius = 25.5
         XCTAssertEqual(try JSONDecoder().decode(Equipment.self, from: JSONEncoder().encode(device)), device)
+    }
+
+    func testAlarmUsesNewestFreshTemperatureAndClearsAtLimit() {
+        let now = Date(timeIntervalSince1970: 1000)
+        var device = Equipment(roomID: UUID(), name: "AC", kind: .airConditioner, position: .init(x: 0, y: 1, z: 0))
+        func reading(_ value: Double, secondsAgo: Double, metric: String = "temperature") -> TelemetryReading {
+            .init(id: UUID().uuidString, deviceID: device.id, metric: metric, value: value, unit: "°C",
+                  timestamp: now.timeIntervalSince1970 - secondsAgo, source: "simulated")
+        }
+        let warm = reading(27, secondsAgo: 10)
+        XCTAssertEqual(device.temperatureAlarm(readings: [warm], at: now), .disabled)
+        device.temperatureAlarmCelsius = 26
+        XCTAssertEqual(device.temperatureAlarm(readings: [warm], at: now), .aboveLimit)
+        XCTAssertEqual(device.temperatureAlarm(readings: [warm, reading(26, secondsAgo: 2)], at: now), .withinLimit)
+        XCTAssertEqual(device.temperatureAlarm(readings: [warm, reading(18, secondsAgo: 1, metric: "targetTemperature")], at: now), .aboveLimit)
+        XCTAssertEqual(device.temperatureAlarm(readings: [warm], at: now.addingTimeInterval(51)), .waiting)
     }
 }

@@ -38,18 +38,20 @@ struct RoomExplorer: View {
                     if furnishing { ProgressView("Preparing furniture…").font(.caption).padding(.bottom, 8) }
                     else { Text(furnishingError ?? "Representative furniture · equipment sizes are illustrative").font(.caption).foregroundStyle(.secondary).padding(.horizontal).padding(.bottom, 8) }
                 }
-                ExplorerSurface(url: appearance == .furnished ? furnishedURL ?? url : url, mode: mode, appearance: appearance,
-                    placing: placing, devices: inventory.devices, latestReadings: inventory.latestReadings, reset: reset,
-                    onPlace: { position, normal in
-                        if var device = moving {
-                            device.position = position; device.surfaceNormal = normal
-                            Task { if await inventory.save(device) { placing = false; moving = nil } }
-                        } else {
-                            var device = Equipment(roomID: room.id, position: position)
-                            device.surfaceNormal = normal; editor = device
-                            placing = false
-                        }
-                    }, onSelect: { selected = $0 }, onError: { error = $0 })
+                TimelineView(.periodic(from: .now, by: 5)) { context in
+                    ExplorerSurface(url: appearance == .furnished ? furnishedURL ?? url : url, mode: mode, appearance: appearance,
+                        placing: placing, devices: inventory.devices, latestReadings: inventory.latestReadings, now: context.date, reset: reset,
+                        onPlace: { position, normal in
+                            if var device = moving {
+                                device.position = position; device.surfaceNormal = normal
+                                Task { if await inventory.save(device) { placing = false; moving = nil } }
+                            } else {
+                                var device = Equipment(roomID: room.id, position: position)
+                                device.surfaceNormal = normal; editor = device
+                                placing = false
+                            }
+                        }, onSelect: { selected = $0 }, onError: { error = $0 })
+                }
                     .frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityLabel("Interactive 3D room").accessibilityIdentifier("roomScene")
                 VStack(spacing: 10) {
                     Text(placing ? "Tap a surface to \(moving == nil ? "place equipment" : "move the marker")." : mode == .walk ? "Drag to look around. Tap the floor to move. Tap a card for details." : "Drag to rotate. Pinch to zoom. Tap a card for details.")
@@ -107,6 +109,7 @@ struct ExplorerSurface: UIViewRepresentable {
     let placing: Bool
     let devices: [Equipment]
     let latestReadings: [UUID: [TelemetryReading]]
+    let now: Date
     let reset: UUID
     let onPlace: (RoomPosition, RoomPosition) -> Void
     let onSelect: (Equipment) -> Void
@@ -234,7 +237,7 @@ struct ExplorerSurface: UIViewRepresentable {
         func updateCards() {
             for device in parent.devices {
                 guard let card = cards[device.id] else { continue }
-                let content = EquipmentCard(device: device, readings: parent.latestReadings[device.id] ?? [])
+                let content = EquipmentCard(device: device, readings: parent.latestReadings[device.id] ?? [], now: parent.now)
                 guard card.content != content else { continue }
                 card.node.geometry = content.geometry()
                 cards[device.id] = (card.node, content)
@@ -306,9 +309,11 @@ struct EquipmentCard: Equatable {
     let name: String
     let value: String
     let status: String
+    let alarm: Bool
 
-    init(device: Equipment, readings: [TelemetryReading]) {
+    init(device: Equipment, readings: [TelemetryReading], now: Date) {
         name = device.name
+        alarm = device.temperatureAlarm(readings: readings, at: now) == .aboveLimit
         let primaryMetric: String
         switch device.kind {
         case .power: primaryMetric = "power"
@@ -318,13 +323,16 @@ struct EquipmentCard: Equatable {
         case .contact: primaryMetric = "open"
         default: primaryMetric = "temperature"
         }
-        let reading = readings.first { $0.metric == primaryMetric }
+        let reading = (alarm ? device.latestTemperature(in: readings) : nil)
+            ?? readings.first { $0.metric == primaryMetric }
             ?? readings.max { $0.timestamp < $1.timestamp }
         if let reading {
             let formattedValue = reading.value.formatted(.number.precision(.fractionLength(0...1)))
             value = reading.unit.isEmpty ? formattedValue : "\(formattedValue) \(reading.unit)"
             let time = reading.date.formatted(date: .omitted, time: .standard)
-            status = reading.source == "simulated" ? "\(time) · SIMULATED" : time
+            let provenance = reading.source == "simulated" ? "SIMULATED" : nil
+            let condition = alarm ? "ALARM" : reading.isFresh(at: now) ? nil : "STALE"
+            status = [condition, provenance, time].compactMap { $0 }.joined(separator: " · ")
         } else {
             value = "No readings"
             status = device.kind.rawValue
@@ -334,7 +342,9 @@ struct EquipmentCard: Equatable {
     func geometry() -> SCNPlane {
         let size = CGSize(width: 384, height: 176)
         let image = UIGraphicsImageRenderer(size: size).image { _ in
-            UIColor(red: 0.07, green: 0.11, blue: 0.17, alpha: 0.97).setFill()
+            let background = alarm ? UIColor(red: 0.46, green: 0.04, blue: 0.10, alpha: 0.97)
+                : UIColor(red: 0.07, green: 0.11, blue: 0.17, alpha: 0.97)
+            background.setFill()
             UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 20).fill()
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byTruncatingTail
@@ -345,7 +355,7 @@ struct EquipmentCard: Equatable {
             }
             draw(name, y: 16, font: .systemFont(ofSize: 24, weight: .semibold), color: .white)
             draw(value, y: 52, font: .monospacedDigitSystemFont(ofSize: 46, weight: .bold), color: .white)
-            draw(status, y: 123, font: .systemFont(ofSize: 22, weight: .medium), color: .systemTeal)
+            draw(status, y: 123, font: .systemFont(ofSize: 22, weight: .medium), color: alarm ? .white : .systemTeal)
         }
         let plane = SCNPlane(width: 0.88, height: 0.40)
         let material = SCNMaterial()

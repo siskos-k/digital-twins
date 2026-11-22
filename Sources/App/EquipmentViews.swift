@@ -74,8 +74,24 @@ final class EquipmentRoomModel: ObservableObject {
 struct EquipmentEditor: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var inventory: EquipmentRoomModel
-    @State var device: Equipment
+    @State private var device: Equipment
     @State private var saving = false
+    @State private var alarmEnabled: Bool
+    @State private var alarmLimitText: String
+
+    init(inventory: EquipmentRoomModel, device: Equipment) {
+        self.inventory = inventory
+        _device = State(initialValue: device)
+        _alarmEnabled = State(initialValue: device.temperatureAlarmCelsius != nil)
+        _alarmLimitText = State(initialValue: (device.temperatureAlarmCelsius ?? 28).formatted(.number.grouping(.never)))
+    }
+
+    private var alarmLimit: Double? {
+        guard let value = try? FloatingPointFormatStyle<Double>.number.parseStrategy.parse(alarmLimitText),
+              value.isFinite else { return nil }
+        return value
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -90,6 +106,14 @@ struct EquipmentEditor: View {
                     Text(String(format: "x %.2f · y %.2f · z %.2f", device.position.x, device.position.y, device.position.z))
                     Text("Use Move marker on the equipment details screen to change its position.").font(.footnote).foregroundStyle(.secondary)
                 }
+                Section("Temperature alarm") {
+                    Toggle("Enable temperature alarm", isOn: $alarmEnabled)
+                    if alarmEnabled {
+                        TextField("Limit in °C", text: $alarmLimitText)
+                            .keyboardType(.numbersAndPunctuation)
+                        if alarmLimit == nil { Text("Enter a temperature in °C.").foregroundStyle(.red) }
+                    }
+                }
                 if let error = inventory.error { Text(error).foregroundStyle(.red) }
             }
             .navigationTitle("Equipment").navigationBarTitleDisplayMode(.inline)
@@ -97,9 +121,10 @@ struct EquipmentEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(saving ? "Saving…" : "Save") {
+                        device.temperatureAlarmCelsius = alarmEnabled ? alarmLimit : nil
                         saving = true
                         Task { @MainActor in if await inventory.save(device) { dismiss() }; saving = false }
-                    }.disabled(saving || device.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }.disabled(saving || (alarmEnabled && alarmLimit == nil) || device.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }.interactiveDismissDisabled(saving)
@@ -130,6 +155,24 @@ struct EquipmentDetail: View {
                         Button("Edit equipment") { editing = device }
                         Button("Move marker") { move(device); dismiss() }
                     }
+                    if let limit = device.temperatureAlarmCelsius {
+                        Section("Temperature alarm") {
+                            Text("Limit \(limit.formatted()) °C")
+                            TimelineView(.periodic(from: .now, by: 5)) { context in
+                                switch device.temperatureAlarm(readings: latest, at: context.date) {
+                                case .aboveLimit:
+                                    Label("Temperature alarm active", systemImage: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.red)
+                                case .withinLimit:
+                                    Label("Temperature within limit", systemImage: "checkmark.circle")
+                                case .waiting:
+                                    Text("Waiting for a recent temperature reading").foregroundStyle(.secondary)
+                                case .disabled:
+                                    EmptyView()
+                                }
+                            }
+                        }
+                    }
                     Section("Local demo readings") {
                         Button(simulating ? "Stop demo readings" : "Start demo readings") { inventory.toggleDemo(id: id) }
                         Text("Simulated readings update the 3D card while you explore this room.").font(.footnote).foregroundStyle(.secondary)
@@ -144,8 +187,10 @@ struct EquipmentDetail: View {
                                     Spacer()
                                     Text("\(reading.value, specifier: "%.2f") \(reading.unit)").monospacedDigit()
                                 }
-                                Text("\(reading.source == "simulated" ? "SIMULATED · " : "")\(reading.date.formatted())\(Date().timeIntervalSince(reading.date) > 60 ? " · Stale" : "")")
-                                    .font(.caption).foregroundStyle(reading.source == "simulated" ? .orange : .secondary)
+                                TimelineView(.periodic(from: .now, by: 5)) { context in
+                                    Text("\(reading.source == "simulated" ? "SIMULATED · " : "")\(reading.date.formatted())\(reading.isFresh(at: context.date) ? "" : " · Stale")")
+                                        .font(.caption).foregroundStyle(reading.source == "simulated" ? .orange : .secondary)
+                                }
                             }
                         }
                     }

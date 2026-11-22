@@ -43,6 +43,7 @@ public struct Equipment: Codable, Identifiable, Equatable {
     public var manufacturer: String
     public var model: String
     public var notes: String
+    public var temperatureAlarmCelsius: Double?
     public init(id: UUID = UUID(), roomID: UUID, name: String = "", kind: EquipmentKind = .environment,
                 position: RoomPosition, manufacturer: String = "", model: String = "", notes: String = "") {
         self.id = id; self.roomID = roomID; self.name = name; self.kind = kind; self.position = position
@@ -53,8 +54,26 @@ public struct Equipment: Codable, Identifiable, Equatable {
         result.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !result.name.isEmpty else { throw EquipmentError.invalid("Enter an equipment name.") }
         guard [position.x, position.y, position.z].allSatisfy({ $0.isFinite }) else { throw EquipmentError.invalid("Equipment position is invalid.") }
+        if let temperatureAlarmCelsius, !temperatureAlarmCelsius.isFinite {
+            throw EquipmentError.invalid("Enter a valid temperature limit.")
+        }
         return result
     }
+
+    public func latestTemperature(in readings: [TelemetryReading]) -> TelemetryReading? {
+        readings.filter { $0.deviceID == id && $0.metric == "temperature" && $0.unit == "°C" }
+            .max { $0.timestamp < $1.timestamp }
+    }
+
+    public func temperatureAlarm(readings: [TelemetryReading], at date: Date) -> TemperatureAlarmState {
+        guard let limit = temperatureAlarmCelsius else { return .disabled }
+        guard let reading = latestTemperature(in: readings), reading.isFresh(at: date) else { return .waiting }
+        return reading.value > limit ? .aboveLimit : .withinLimit
+    }
+}
+
+public enum TemperatureAlarmState: Equatable {
+    case disabled, waiting, withinLimit, aboveLimit
 }
 
 public enum EquipmentError: LocalizedError {
@@ -73,6 +92,9 @@ public struct TelemetryReading: Codable, Identifiable, Equatable {
     public let timestamp: Double
     public let source: String
     public var date: Date { Date(timeIntervalSince1970: timestamp) }
+    public func isFresh(at now: Date) -> Bool {
+        (-5...60).contains(now.timeIntervalSince(date))
+    }
     public init(id: String, deviceID: UUID, metric: String, value: Double, unit: String, timestamp: Double, source: String) {
         self.id = id; self.deviceID = deviceID; self.metric = metric; self.value = value; self.unit = unit
         self.timestamp = timestamp; self.source = source
