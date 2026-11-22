@@ -79,6 +79,7 @@ struct CaptureSurface: UIViewRepresentable {
 
 struct ScanFlow: View {
     @ObservedObject var library: LibraryModel
+    let homeID: UUID?
     @StateObject private var scanner = ScannerModel()
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
@@ -86,7 +87,7 @@ struct ScanFlow: View {
         NavigationStack {
             Group {
                 if let result = scanner.result {
-                    ReviewView(captured: result, library: library)
+                    ReviewView(captured: result, library: library, homeID: homeID)
                 } else if let error = scanner.error {
                     ContentUnavailableView {
                         Label("Scan stopped", systemImage: "exclamationmark.triangle")

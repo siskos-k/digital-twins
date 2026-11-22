@@ -2,6 +2,33 @@ import XCTest
 @testable import RoomTwinCore
 
 final class RoomStoreTests: XCTestCase {
+    func testHomeAssignmentAndRenamePreserveRoomFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = RoomStore(root: root)
+        let model = Data([1, 2, 3])
+        let room = try store.save(name: "Living room", elements: [], capturedJSON: Data("{}".utf8)) {
+            try model.write(to: $0)
+        }
+        var catalog = try store.loadHomeCatalog()
+        XCTAssertNil(catalog.homeID(for: room.id))
+        let first = try catalog.saveHome(name: "My flat")
+        let second = try catalog.saveHome(name: "Second home")
+        try catalog.assign(roomID: room.id, to: first.id)
+        XCTAssertThrowsError(try catalog.deleteHome(id: first.id))
+        try catalog.saveHome(name: "Flat", id: first.id)
+        try store.saveHomeCatalog(catalog)
+
+        var reopened = try RoomStore(root: root).loadHomeCatalog()
+        XCTAssertEqual(reopened.homeID(for: room.id), first.id)
+        XCTAssertEqual(reopened.homes.first { $0.id == first.id }?.name, "Flat")
+        try reopened.assign(roomID: room.id, to: second.id)
+        try reopened.deleteHome(id: first.id)
+        try store.saveHomeCatalog(reopened)
+        XCTAssertEqual(try store.loadHomeCatalog().homeID(for: room.id), second.id)
+        XCTAssertEqual(try store.list(), [room])
+        XCTAssertEqual(try Data(contentsOf: store.modelURL(for: room)), model)
+    }
     private func withStore(_ body: (RoomStore) throws -> Void) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

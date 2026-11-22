@@ -5,6 +5,7 @@ import RoomTwinCore
 
 struct ReviewView: View {
     private let captured: CapturedRoom?
+    private let scanHomeID: UUID?
     @ObservedObject var library: LibraryModel
     @State private var saved: SavedRoom?
     @AppStorage("roomAppearance") private var appearance = RoomAppearance.furnished
@@ -18,12 +19,12 @@ struct ReviewView: View {
     @State private var busy = false
     @State private var exploring = false
     @State private var sharing: ShareItems?
-    init(captured: CapturedRoom, library: LibraryModel) {
-        self.captured = captured; self.library = library
+    init(captured: CapturedRoom, library: LibraryModel, homeID: UUID? = nil) {
+        self.captured = captured; self.library = library; scanHomeID = homeID
         _name = State(initialValue: "Room \(Date().formatted(date: .abbreviated, time: .omitted))")
     }
     init(saved: SavedRoom, library: LibraryModel) {
-        captured = nil; self.library = library
+        captured = nil; scanHomeID = nil; self.library = library
         _saved = State(initialValue: saved); _name = State(initialValue: saved.name)
         _modelURL = State(initialValue: library.store.modelURL(for: saved))
     }
@@ -58,13 +59,22 @@ struct ReviewView: View {
                     } label: { Label(busy ? "Saving…" : "Save room", systemImage: "tray.and.arrow.down").frame(maxWidth: .infinity) }
                     .buttonStyle(.borderedProminent).controlSize(.large)
                     .disabled(busy || modelURL == nil || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                } else {
+                } else if let saved {
                     Button { exploring = true } label: {
                         Label("Explore room & equipment", systemImage: "figure.walk").frame(maxWidth: .infinity)
                     }.buttonStyle(.borderedProminent).controlSize(.large)
                     Label("Saved on this iPhone", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    HStack {
+                        Label("Home", systemImage: "house")
+                        Spacer()
+                        Picker("Home", selection: homeSelection(for: saved)) {
+                            Text("Unassigned").tag(nil as UUID?)
+                            ForEach(library.catalog.homes) { home in Text(home.name).tag(Optional(home.id)) }
+                        }
+                        .labelsHidden()
+                        .accessibilityIdentifier("roomHome")
+                    }
                     Button {
-                        guard let saved else { return }
                         do { sharing = ShareItems(urls: try library.store.exportURLs(for: saved)) }
                         catch { self.error = error.localizedDescription }
                     } label: { Label("Export model and room data", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity) }
@@ -106,6 +116,13 @@ struct ReviewView: View {
             if modelURL == nil { Button("Retry preview") { Task { await preparePreview() } } }
         } message: { Text(error ?? "") }
     }
+    private func homeSelection(for room: SavedRoom) -> Binding<UUID?> {
+        Binding(get: { library.catalog.homeID(for: room.id) }, set: { homeID in
+            do { try library.assign(room, to: homeID) }
+            catch { self.error = error.localizedDescription }
+        })
+    }
+
     @MainActor private func preparePreview() async {
         guard modelURL == nil, let captured else { return }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("DigitalTwins-\(UUID())", isDirectory: true)
@@ -142,8 +159,14 @@ struct ReviewView: View {
                         try FileManager.default.copyItem(at: modelURL, to: destination)
                     }
                 }.value
-                saved = room; self.modelURL = store.modelURL(for: room); library.reload()
+                saved = room
+                self.modelURL = store.modelURL(for: room)
                 cleanupPreview()
+                if let scanHomeID {
+                    do { try library.assign(room, to: scanHomeID) }
+                    catch { self.error = "Room saved in Unassigned rooms. \(error.localizedDescription)" }
+                }
+                library.reload()
             } catch { self.error = "Could not save this room: \(error.localizedDescription). You can try again." }
         }
     }
