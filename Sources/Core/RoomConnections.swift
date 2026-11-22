@@ -1,5 +1,46 @@
 import Foundation
 
+public struct RoomWall {
+    public let start: RoomPosition
+    public let end: RoomPosition
+
+    public init(start: RoomPosition, end: RoomPosition) {
+        self.start = start
+        self.end = end
+    }
+
+    public static func nearest(to point: RoomPosition, in walls: [RoomWall]) -> (wall: RoomWall, position: RoomPosition)? {
+        var nearest: (wall: RoomWall, position: RoomPosition)?
+        var bestDistance = Float.infinity
+        for wall in walls {
+            let dx = wall.end.x - wall.start.x
+            let dz = wall.end.z - wall.start.z
+            let lengthSquared = dx * dx + dz * dz
+            guard lengthSquared.isFinite, lengthSquared > 0.0001 else { continue }
+            let along = ((point.x - wall.start.x) * dx + (point.z - wall.start.z) * dz) / lengthSquared
+            let fraction = min(1, max(0, along))
+            let x = wall.start.x + dx * fraction
+            let z = wall.start.z + dz * fraction
+            let distance = hypot(point.x - x, point.z - z)
+            if distance < bestDistance {
+                bestDistance = distance
+                nearest = (wall, RoomPosition(x: x, y: point.y, z: z))
+            }
+        }
+        return nearest
+    }
+
+    public func inwardPoint(from position: RoomPosition, toward tap: RoomPosition) -> RoomPosition {
+        let dx = end.x - start.x
+        let dz = end.z - start.z
+        let length = hypot(dx, dz)
+        let nx = -dz / length
+        let nz = dx / length
+        let inward = (tap.x - position.x) * nx + (tap.z - position.z) * nz
+        return RoomPosition(x: position.x + nx * inward, y: position.y, z: position.z + nz * inward)
+    }
+}
+
 public struct RoomDoorway: Codable, Equatable {
     public let roomID: UUID
     public let position: RoomPosition
@@ -26,8 +67,8 @@ public struct RoomConnection: Codable, Equatable, Identifiable {
     public let first: RoomDoorway
     public let second: RoomDoorway
 
-    init(first: RoomDoorway, second: RoomDoorway) {
-        id = UUID()
+    init(id: UUID = UUID(), first: RoomDoorway, second: RoomDoorway) {
+        self.id = id
         self.first = first
         self.second = second
     }

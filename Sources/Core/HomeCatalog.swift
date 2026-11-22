@@ -58,6 +58,14 @@ public struct HomeCatalog: Codable, Equatable {
         savedConnections?.removeAll { $0.id == id }
     }
 
+    public mutating func updateDoorways(id: UUID, first: RoomDoorway, second: RoomDoorway, in homeID: UUID) throws {
+        guard assignments[first.roomID] == homeID, assignments[second.roomID] == homeID,
+              let index = savedConnections?.firstIndex(where: {
+                  $0.id == id && $0.first.roomID == first.roomID && $0.second.roomID == second.roomID
+              }) else { throw HomeError.unknownConnection }
+        savedConnections?[index] = RoomConnection(id: id, first: first, second: second)
+    }
+
     public mutating func deleteHome(id: UUID) throws {
         guard !assignments.values.contains(id) else { throw HomeError.homeNotEmpty }
         homes.removeAll { $0.id == id }
@@ -65,7 +73,7 @@ public struct HomeCatalog: Codable, Equatable {
 }
 
 public enum HomeError: LocalizedError {
-    case emptyName, unknownHome, homeNotEmpty, invalidDoorway, invalidConnection, alreadyConnected
+    case emptyName, unknownHome, homeNotEmpty, invalidDoorway, invalidConnection, alreadyConnected, unknownConnection
 
     public var errorDescription: String? {
         switch self {
@@ -75,6 +83,7 @@ public enum HomeError: LocalizedError {
         case .invalidDoorway: return "Tap inside the room, at least 15 cm from the doorway point."
         case .invalidConnection: return "Choose two different rooms in the same home."
         case .alreadyConnected: return "These rooms already share a layout. Remove a link first to realign them."
+        case .unknownConnection: return "This room connection no longer exists."
         }
     }
 }

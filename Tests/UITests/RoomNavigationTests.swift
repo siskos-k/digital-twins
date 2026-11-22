@@ -38,6 +38,14 @@ final class RoomNavigationTests: XCTestCase {
         app.buttons["Save link"].tap()
         let layout = app.buttons["View 3D layout"]
         XCTAssertTrue(layout.waitForExistence(timeout: 5))
+        app.buttons["editDoorways"].tap()
+        app.buttons["Change first doorway"].tap()
+        XCTAssertTrue(app.switches["Snap to nearest wall"].waitForExistence(timeout: 5))
+        let plan = app.otherElements["doorwayPlan"].firstMatch
+        plan.coordinate(withNormalizedOffset: CGVector(dx: 0.54, dy: 0.63)).tap()
+        plan.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.50)).tap()
+        app.buttons["Use doorway"].tap()
+        app.buttons["Save changes"].tap()
         layout.tap()
         XCTAssertTrue(app.staticTexts["2 aligned rooms"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.otherElements["homeLayoutScene"].firstMatch.exists)

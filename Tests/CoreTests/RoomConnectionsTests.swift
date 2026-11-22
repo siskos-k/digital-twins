@@ -3,6 +3,18 @@ import XCTest
 @testable import RoomTwinCore
 
 final class RoomConnectionsTests: XCTestCase {
+    func testSnapUsesTheNearestFiniteWallAndFacesIntoTheRoom() throws {
+        let short = RoomWall(start: .init(x: 0, y: 0, z: 0), end: .init(x: 1, y: 0, z: 0))
+        let diagonal = RoomWall(start: .init(x: 3, y: 0, z: 1), end: .init(x: 5, y: 0, z: 3))
+        let tap = RoomPosition(x: 4.5, y: 0.2, z: 1.5)
+        let hit = try XCTUnwrap(RoomWall.nearest(to: tap, in: [short, diagonal]))
+        assertPosition(hit.position, matches: .init(x: 4, y: 0.2, z: 2))
+        let facing = hit.wall.inwardPoint(from: hit.position, toward: .init(x: 5, y: 0.2, z: 2))
+        assertPosition(facing, matches: .init(x: 4.5, y: 0.2, z: 1.5))
+        let overEnd = try XCTUnwrap(RoomWall.nearest(to: .init(x: 2, y: 0, z: 0.2), in: [short]))
+        assertPosition(overEnd.position, matches: short.end)
+    }
+
     func testDoorwaysAlignAcrossThreeRoomsAndLinksPersist() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -26,7 +38,14 @@ final class RoomConnectionsTests: XCTestCase {
         try store.saveHomeCatalog(catalog)
 
         var reopened = try store.loadHomeCatalog()
-        let links = reopened.connections(in: home.id)
+        let original = try XCTUnwrap(reopened.connections(in: home.id).first)
+        let movedDoor = try RoomDoorway(roomID: rooms[0], position: .init(x: 2, y: 0, z: 1.5),
+                                       inside: .init(x: 1, y: 0, z: 1.5))
+        try reopened.updateDoorways(id: original.id, first: movedDoor, second: original.second, in: home.id)
+        try store.saveHomeCatalog(reopened)
+        let links = try store.loadHomeCatalog().connections(in: home.id)
+        XCTAssertEqual(links.first?.id, original.id)
+        XCTAssertEqual(links.first?.first, movedDoor)
         XCTAssertEqual(links.count, 2)
         for root in rooms {
             let layout = RoomPlacement.layout(from: root, connections: links)

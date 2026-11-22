@@ -1,10 +1,12 @@
 import SceneKit
 import SwiftUI
 import RoomTwinCore
+import RoomPlan
 
 struct RoomLinkEditor: View {
     @ObservedObject var library: LibraryModel
     let homeID: UUID
+    let connection: RoomConnection?
     @State private var firstID: UUID?
     @State private var secondID: UUID?
     @State private var first: RoomDoorway?
@@ -19,9 +21,17 @@ struct RoomLinkEditor: View {
         var id: UUID { room.id }
     }
 
-    init(library: LibraryModel, homeID: UUID) {
+    init(library: LibraryModel, homeID: UUID, connection: RoomConnection? = nil) {
         self.library = library
         self.homeID = homeID
+        self.connection = connection
+        if let connection {
+            _firstID = State(initialValue: connection.first.roomID)
+            _secondID = State(initialValue: connection.second.roomID)
+            _first = State(initialValue: connection.first)
+            _second = State(initialValue: connection.second)
+            return
+        }
         let rooms = library.rooms(in: homeID)
         let first = rooms.first?.id
         let links = library.catalog.connections(in: homeID)
@@ -42,21 +52,30 @@ struct RoomLinkEditor: View {
     var body: some View {
         NavigationStack {
             Form {
-                Text("Choose adjacent rooms and mark the same doorway in both scans.")
+                Text(connection == nil ? "Choose adjacent rooms and mark the same doorway in both scans."
+                     : "Change either side of the doorway to update the layout.")
                 Section("First room") {
-                    Picker("Room", selection: $firstID) {
-                        ForEach(rooms) { Text($0.name).tag(Optional($0.id)) }
+                    if let connection {
+                        Text(roomName(connection.first.roomID))
+                    } else {
+                        Picker("Room", selection: $firstID) {
+                            ForEach(rooms) { Text($0.name).tag(Optional($0.id)) }
+                        }
                     }
                     Button(first == nil ? "Mark first doorway" : "Change first doorway") {
                         pick(firstID, isFirst: true)
                     }.disabled(firstID == nil)
                 }
                 Section("Adjacent room") {
-                    if destinations.isEmpty {
+                    if connection == nil && destinations.isEmpty {
                         Text("All rooms already share this layout.").foregroundStyle(.secondary)
                     } else {
-                        Picker("Room", selection: $secondID) {
-                            ForEach(destinations) { Text($0.name).tag(Optional($0.id)) }
+                        if let connection {
+                            Text(roomName(connection.second.roomID))
+                        } else {
+                            Picker("Room", selection: $secondID) {
+                                ForEach(destinations) { Text($0.name).tag(Optional($0.id)) }
+                            }
                         }
                         Button(second == nil ? "Mark second doorway" : "Change second doorway") {
                             pick(secondID, isFirst: false)
@@ -70,21 +89,25 @@ struct RoomLinkEditor: View {
                 if !destinations.contains(where: { $0.id == secondID }) { secondID = destinations.first?.id }
             }
             .onChange(of: secondID) { _, _ in second = nil }
-            .navigationTitle("Link rooms")
+            .navigationTitle(connection == nil ? "Link rooms" : "Edit doorways")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save link", action: save).disabled(first == nil || second == nil)
+                    Button(connection == nil ? "Save link" : "Save changes", action: save)
+                        .disabled(first == nil || second == nil)
                 }
             }
             .sheet(item: $picking) { request in
-                DoorwayEditor(room: request.room, url: library.store.modelURL(for: request.room)) { doorway in
+                DoorwayEditor(room: request.room, url: library.store.modelURL(for: request.room),
+                              existing: request.isFirst ? first : second) { doorway in
                     if request.isFirst { first = doorway } else { second = doorway }
                 }
             }
         }
     }
+
+    private func roomName(_ id: UUID) -> String { rooms.first { $0.id == id }?.name ?? "Room" }
 
     private func pick(_ id: UUID?, isFirst: Bool) {
         guard let room = rooms.first(where: { $0.id == id }) else { return }
@@ -94,7 +117,10 @@ struct RoomLinkEditor: View {
     private func save() {
         guard let first, let second else { return }
         do {
-            try library.changeCatalog { try $0.link(first, to: second, in: homeID) }
+            try library.changeCatalog {
+                if let connection { try $0.updateDoorways(id: connection.id, first: first, second: second, in: homeID) }
+                else { try $0.link(first, to: second, in: homeID) }
+            }
             dismiss()
         } catch { self.error = error.localizedDescription }
     }
@@ -103,32 +129,53 @@ struct RoomLinkEditor: View {
 private struct DoorwayEditor: View {
     let room: SavedRoom
     let url: URL
+    let existing: RoomDoorway?
     let onSave: (RoomDoorway) -> Void
-    @State private var position: RoomPosition?
+    @State private var doorwayTap: RoomPosition?
     @State private var inside: RoomPosition?
-    @State private var error: String?
+    @State private var modelError: String?
+    @State private var walls: [RoomWall] = []
+    @State private var snapToWall = true
     @Environment(\.dismiss) private var dismiss
 
+    private var snap: (wall: RoomWall, position: RoomPosition)? {
+        guard snapToWall, let doorwayTap else { return nil }
+        return RoomWall.nearest(to: doorwayTap, in: walls)
+    }
+    private var position: RoomPosition? { snap?.position ?? doorwayTap }
+    private var facingPoint: RoomPosition? {
+        guard let inside else { return nil }
+        if let snap { return snap.wall.inwardPoint(from: snap.position, toward: inside) }
+        return inside
+    }
     private var doorway: RoomDoorway? {
-        guard let position, let inside else { return nil }
-        return try? RoomDoorway(roomID: room.id, position: position, inside: inside)
+        guard let position, let facingPoint else { return nil }
+        return try? RoomDoorway(roomID: room.id, position: position, inside: facingPoint)
     }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
                 Text(position == nil ? "Tap the middle of the doorway."
-                     : inside == nil ? "Tap straight inside the room, perpendicular to the doorway."
+                     : doorway == nil ? "Tap inside the room, away from the doorway."
                      : "Blue marks the doorway. Green points into the room.")
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
-                DoorwayPlan(url: url, position: position, inside: inside, onTap: mark, onError: { error = $0 })
+                if !walls.isEmpty {
+                    Toggle("Snap to nearest wall", isOn: $snapToWall).padding(.horizontal)
+                }
+                DoorwayPlan(url: url, position: position ?? existing?.position,
+                            inside: position == nil ? existing?.pointInside(distance: 0.6) : doorway?.pointInside(distance: 0.6),
+                            onTap: mark, onLoadWalls: { walls = $0 }, onError: { modelError = $0 })
                     .aspectRatio(1, contentMode: .fit)
                     .accessibilityLabel("Doorway floor plan")
                     .accessibilityIdentifier("doorwayPlan")
-                if let error { Text(error).font(.footnote).foregroundStyle(.red).padding(.horizontal) }
-                Button("Reset points") { position = nil; inside = nil; error = nil }
-                    .disabled(position == nil)
+                if let modelError { Text(modelError).font(.footnote).foregroundStyle(.red).padding(.horizontal) }
+                if inside != nil && doorway == nil {
+                    Text("Tap farther inside the room.").font(.footnote).foregroundStyle(.red)
+                }
+                Button("Reset points") { doorwayTap = nil; inside = nil }
+                    .disabled(doorwayTap == nil)
                     .padding(.bottom)
             }
             .navigationTitle(room.name)
@@ -145,15 +192,8 @@ private struct DoorwayEditor: View {
     }
 
     private func mark(_ point: RoomPosition) {
-        if let position {
-            do {
-                _ = try RoomDoorway(roomID: room.id, position: position, inside: point)
-                inside = point
-                error = nil
-            } catch { self.error = error.localizedDescription }
-        } else {
-            position = point
-        }
+        if doorwayTap == nil { doorwayTap = point }
+        else { inside = point }
     }
 }
 
@@ -162,6 +202,7 @@ private struct DoorwayPlan: UIViewRepresentable {
     let position: RoomPosition?
     let inside: RoomPosition?
     let onTap: (RoomPosition) -> Void
+    let onLoadWalls: ([RoomWall]) -> Void
     let onError: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -187,11 +228,37 @@ private struct DoorwayPlan: UIViewRepresentable {
             view.scene = scene
             view.pointOfView = camera
             context.coordinator.bounds = bounds
+            let walls = walls(in: bounds)
+            DispatchQueue.main.async { onLoadWalls(walls) }
             view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap(_:))))
         } catch {
             DispatchQueue.main.async { onError("Could not open the room model: \(error.localizedDescription)") }
         }
         return view
+    }
+
+    private func walls(in bounds: (min: SCNVector3, max: SCNVector3)) -> [RoomWall] {
+        let json = url.deletingLastPathComponent().appendingPathComponent("room.json")
+        guard let data = try? Data(contentsOf: json) else { return [] }
+        if let room = try? JSONDecoder().decode(CapturedRoom.self, from: data) {
+            return room.walls.filter { $0.curve == nil }.map { wall in
+                let halfWidth = wall.dimensions.x / 2
+                let a = wall.transform * SIMD4<Float>(-halfWidth, 0, 0, 1)
+                let b = wall.transform * SIMD4<Float>(halfWidth, 0, 0, 1)
+                return RoomWall(start: RoomPosition(x: a.x, y: a.y, z: a.z),
+                                end: RoomPosition(x: b.x, y: b.y, z: b.z))
+            }
+        }
+        // The synthetic model has an open front, which acts as its doorway boundary.
+        guard let metadata = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              metadata["source"] as? String == "simulated" else { return [] }
+        let corners = [
+            RoomPosition(x: bounds.min.x, y: bounds.min.y, z: bounds.min.z),
+            RoomPosition(x: bounds.max.x, y: bounds.min.y, z: bounds.min.z),
+            RoomPosition(x: bounds.max.x, y: bounds.min.y, z: bounds.max.z),
+            RoomPosition(x: bounds.min.x, y: bounds.min.y, z: bounds.max.z)
+        ]
+        return corners.indices.map { RoomWall(start: corners[$0], end: corners[($0 + 1) % corners.count]) }
     }
 
     func updateUIView(_ uiView: SCNView, context: Context) {

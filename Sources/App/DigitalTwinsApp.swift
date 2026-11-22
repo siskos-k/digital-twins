@@ -205,6 +205,7 @@ private struct HomeRoomsView: View {
     @State private var renaming = false
     @State private var confirmingDeletion = false
     @State private var linking = false
+    @State private var editingConnection: RoomConnection?
     @State private var showingLayout = false
     @State private var linkToRemove: UUID?
 
@@ -225,7 +226,11 @@ private struct HomeRoomsView: View {
                         Button("View 3D layout", systemImage: "cube.transparent") { showingLayout = true }
                     }
                     ForEach(links) { link in
-                        Label("\(roomName(link.first.roomID)) ↔ \(roomName(link.second.roomID))", systemImage: "door.left.hand.open")
+                        Button { editingConnection = link } label: {
+                            Label("\(roomName(link.first.roomID)) ↔ \(roomName(link.second.roomID))", systemImage: "door.left.hand.open")
+                        }
+                            .accessibilityHint("Edit doorways")
+                            .accessibilityIdentifier("editDoorways")
                             .swipeActions {
                                 Button("Unlink", role: .destructive) { linkToRemove = link.id }
                             }
@@ -251,6 +256,9 @@ private struct HomeRoomsView: View {
             if let home { HomeEditor(library: library, home: home) }
         }
         .sheet(isPresented: $linking) { RoomLinkEditor(library: library, homeID: homeID) }
+        .sheet(item: $editingConnection) { connection in
+            RoomLinkEditor(library: library, homeID: homeID, connection: connection)
+        }
         .fullScreenCover(isPresented: $showingLayout) {
             if let first = links.first {
                 HomeLayoutView(rooms: rooms, links: links, store: library.store, rootID: first.first.roomID)
