@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0AF1D02F8126D64D9D80E671 /* HomeConnections.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6556FD475B10E8B99F6C3BB8 /* HomeConnections.swift */; };
 		1A7F324C4369AADDB983611F /* RoomTwinCore in Frameworks */ = {isa = PBXBuildFile; productRef = 30A99FA16E407DBF56FAD8E3 /* RoomTwinCore */; };
 		32A260CC6ADF116BB7E0BCAA /* RoomExplorer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 067AD2CF576B782924518478 /* RoomExplorer.swift */; };
 		400AF8F121C78990AD108E45 /* FurnitureRenderingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5767878024545B7D624BDF98 /* FurnitureRenderingTests.swift */; };
@@ -54,6 +55,7 @@
 		4535C31F3043BFD3E58D3DFA /* Furniture.bundle */ = {isa = PBXFileReference; lastKnownFileType = wrapper.cfbundle; path = Furniture.bundle; sourceTree = "<group>"; };
 		5767878024545B7D624BDF98 /* FurnitureRenderingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FurnitureRenderingTests.swift; sourceTree = "<group>"; };
 		5CE433CEA59795DA98670591 /* RoomNavigationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoomNavigationTests.swift; sourceTree = "<group>"; };
+		6556FD475B10E8B99F6C3BB8 /* HomeConnections.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeConnections.swift; sourceTree = "<group>"; };
 		73C64F3AA62957F023C941DE /* thesis */ = {isa = PBXFileReference; lastKnownFileType = folder; name = thesis; path = .; sourceTree = SOURCE_ROOT; };
 		762B18FB5C74907BFC781647 /* DigitalTwinsUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = DigitalTwinsUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		882445692D545912C77815E6 /* DigitalTwins.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = DigitalTwins.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -84,6 +86,7 @@
 				CC84AE79CA23A1B215116A5B /* EquipmentViews.swift */,
 				C19E8AD006504A557E8B2FFB /* FurnishedRoomRenderer.swift */,
 				FED23D18106EA1F8A83F882C /* FurnitureGeometry.swift */,
+				6556FD475B10E8B99F6C3BB8 /* HomeConnections.swift */,
 				3F9A9BD96658B93EEAAFA285 /* Info.plist */,
 				2DA741A26543E4D7B5D78216 /* MQTTSession.swift */,
 				06E6C1FBEC94D77FA9585114 /* ReviewView.swift */,
@@ -281,6 +284,7 @@
 				908B74C29F513D86FC22DCF4 /* EquipmentViews.swift in Sources */,
 				B4D8F85BDD3EF39BB4FC0BFC /* FurnishedRoomRenderer.swift in Sources */,
 				CC2FADBA7E3BC3A936EF4BF4 /* FurnitureGeometry.swift in Sources */,
+				0AF1D02F8126D64D9D80E671 /* HomeConnections.swift in Sources */,
 				8C0006B2FFF6CEE0C1E70830 /* MQTTSession.swift in Sources */,
 				E667AD4306B11E01655AC2D5 /* ReviewView.swift in Sources */,
 				32A260CC6ADF116BB7E0BCAA /* RoomExplorer.swift in Sources */,

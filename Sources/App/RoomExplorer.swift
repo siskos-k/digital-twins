@@ -9,12 +9,15 @@ enum ExploreMode: String, CaseIterable { case orbit = "Overview", walk = "Walk i
 struct RoomExplorer: View {
     let room: SavedRoom
     let url: URL
+    let entry: RoomDoorway?
+    let portals: [RoomPortal]
+    let onEnter: (RoomPortal) -> Void
     @StateObject private var inventory: EquipmentRoomModel
     @AppStorage("roomAppearance") private var appearance = RoomAppearance.furnished
     @State private var furnishedURL: URL?
     @State private var furnishing = false
     @State private var furnishingError: String?
-    @State private var mode = ExploreMode.orbit
+    @State private var mode: ExploreMode
     @State private var placing = false
     @State private var moving: Equipment?
     @State private var editor: Equipment?
@@ -24,8 +27,13 @@ struct RoomExplorer: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var mqtt: MQTTSession
-    init(room: SavedRoom, url: URL) {
-        self.room = room; self.url = url
+    init(room: SavedRoom, url: URL, entry: RoomDoorway?, portals: [RoomPortal], onEnter: @escaping (RoomPortal) -> Void) {
+        self.room = room
+        self.url = url
+        self.entry = entry
+        self.portals = portals
+        self.onEnter = onEnter
+        _mode = State(initialValue: entry == nil ? .orbit : .walk)
         _inventory = StateObject(wrappedValue: EquipmentRoomModel(roomID: room.id))
     }
     var body: some View {
@@ -42,6 +50,7 @@ struct RoomExplorer: View {
                 TimelineView(.periodic(from: .now, by: 5)) { context in
                     ExplorerSurface(url: appearance == .furnished ? furnishedURL ?? url : url, mode: mode, appearance: appearance,
                         placing: placing, devices: inventory.devices, latestReadings: inventory.latestReadings, now: context.date, reset: reset,
+                        entry: entry, portals: portals, onEnter: onEnter,
                         onPlace: { position, normal in
                             if var device = moving {
                                 device.position = position; device.surfaceNormal = normal
@@ -64,9 +73,14 @@ struct RoomExplorer: View {
                         Button("Reset view", systemImage: "arrow.counterclockwise") { reset = UUID() }.buttonStyle(.bordered)
                     }
                 }.padding().background(.bar)
-                if !inventory.devices.isEmpty {
+                if !inventory.devices.isEmpty || !portals.isEmpty {
                     ScrollView(.horizontal) {
                         HStack {
+                            ForEach(portals) { portal in
+                                Button("Enter \(portal.destination.name)", systemImage: "door.left.hand.open") {
+                                    onEnter(portal)
+                                }.buttonStyle(.bordered).disabled(placing)
+                            }
                             ForEach(inventory.devices) { device in
                                 Button { selected = device } label: { Label(device.name, systemImage: device.kind.symbol) }.buttonStyle(.bordered)
                             }
@@ -116,6 +130,9 @@ struct ExplorerSurface: UIViewRepresentable {
     let latestReadings: [UUID: [TelemetryReading]]
     let now: Date
     let reset: UUID
+    let entry: RoomDoorway?
+    let portals: [RoomPortal]
+    let onEnter: (RoomPortal) -> Void
     let onPlace: (RoomPosition, RoomPosition) -> Void
     let onSelect: (Equipment) -> Void
     let onError: (String) -> Void
@@ -149,16 +166,19 @@ struct ExplorerSurface: UIViewRepresentable {
         if changed { coordinator.resetCamera() }
         coordinator.updateMarkers()
         coordinator.updateCards()
+        coordinator.updatePortals()
     }
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: ExplorerSurface
         weak var view: SCNView?
         let camera = SCNNode()
         let markers = SCNNode()
+        let portalNodes = SCNNode()
         var minimum = SCNVector3Zero, maximum = SCNVector3Zero
         var yaw: Float = 0, pitch: Float = 0
         var shownDevices: [Equipment] = []
         var shownAppearance: RoomAppearance?
+        var shownPortals: [RoomPortal] = []
         var cards: [UUID: (node: SCNNode, content: EquipmentCard?)] = [:]
         init(_ parent: ExplorerSurface) { self.parent = parent }
         func load(preservingCamera: Bool = false) throws {
@@ -175,6 +195,7 @@ struct ExplorerSurface: UIViewRepresentable {
             camera.camera = SCNCamera(); camera.camera?.zNear = 0.05; camera.camera?.zFar = 1000; camera.camera?.fieldOfView = 75; camera.camera?.projectionDirection = .vertical
             scene.rootNode.addChildNode(camera)
             scene.rootNode.addChildNode(markers)
+            scene.rootNode.addChildNode(portalNodes)
             let floor = SCNNode(geometry: SCNPlane(width: CGFloat(max(maximum.x - minimum.x, 1)), height: CGFloat(max(maximum.z - minimum.z, 1))))
             floor.name = "navigation-floor"; floor.categoryBitMask = 2
             floor.eulerAngles.x = -.pi / 2
@@ -186,6 +207,7 @@ struct ExplorerSurface: UIViewRepresentable {
             else { resetCamera() }
             shownAppearance = nil; updateMarkers()
             updateCards()
+            updatePortals()
         }
         func resetCamera() {
             guard let view else { return }
@@ -198,9 +220,21 @@ struct ExplorerSurface: UIViewRepresentable {
                 view.defaultCameraController.target = centre
             } else {
                 let floorCentre = SCNVector3(centre.x, minimum.y + min(1.6, max((maximum.y - minimum.y) * 0.6, 0.5)), centre.z)
-                camera.position = nearestFreePosition(to: floorCentre) ?? floorCentre
-                yaw = -0.25; pitch = -0.45; camera.eulerAngles = SCNVector3(pitch, yaw, 0)
+                if let entry = parent.entry, let position = entryPosition(entry, eyeHeight: floorCentre.y) {
+                    camera.position = position
+                    yaw = entry.inwardYaw + .pi
+                    pitch = -0.20
+                } else {
+                    camera.position = nearestFreePosition(to: floorCentre) ?? floorCentre
+                    yaw = -0.25
+                    pitch = -0.45
+                }
+                camera.eulerAngles = SCNVector3(pitch, yaw, 0)
             }
+        }
+        private func entryPosition(_ door: RoomDoorway, eyeHeight: Float) -> SCNVector3? {
+            let inside = door.pointInside(distance: 0.65)
+            return nearestFreePosition(to: SCNVector3(inside.x, eyeHeight, inside.z))
         }
         func updateMarkers() {
             guard shownDevices != parent.devices || shownAppearance != parent.appearance else { return }
@@ -229,14 +263,29 @@ struct ExplorerSurface: UIViewRepresentable {
                 beacon.geometry?.firstMaterial?.diffuse.contents = UIColor.systemOrange
                 beacon.geometry?.firstMaterial?.emission.contents = UIColor.systemOrange.withAlphaComponent(0.4)
                 marker.addChildNode(beacon)
+                let anchor = SCNNode()
+                anchor.position = SCNVector3(0, 0.30, 0.12)
+                anchor.constraints = [SCNBillboardConstraint(), Self.cardScale(toward: camera)]
                 let card = SCNNode()
-                card.position = SCNVector3(0, 0.46, 0.12)
-                card.constraints = [SCNBillboardConstraint()]
-                marker.addChildNode(card)
+                card.position.y = 0.20
+                anchor.addChildNode(card)
+                marker.addChildNode(anchor)
                 cards[device.id] = (card, nil)
                 marker.enumerateChildNodes { node, _ in node.categoryBitMask = 4 }
                 marker.categoryBitMask = 4
                 markers.addChildNode(marker)
+            }
+        }
+        private static func cardScale(toward camera: SCNNode) -> SCNTransformConstraint {
+            SCNTransformConstraint(inWorldSpace: true) { [weak camera] _, transform in
+                guard let camera else { return transform }
+                let position = SIMD3(transform.m41, transform.m42, transform.m43)
+                let distance = simd_distance(camera.presentation.simdWorldPosition, position)
+                let existingScale = simd_length(SIMD3(transform.m11, transform.m12, transform.m13))
+                guard existingScale > 0 else { return transform }
+                // Keep the text readable at both orbit and walking distances.
+                let scale = min(6, max(0.25, distance * 0.43)) / existingScale
+                return SCNMatrix4Scale(transform, scale, scale, scale)
             }
         }
         func updateCards() {
@@ -248,21 +297,54 @@ struct ExplorerSurface: UIViewRepresentable {
                 cards[device.id] = (card.node, content)
             }
         }
+        func updatePortals() {
+            guard shownPortals != parent.portals else { return }
+            shownPortals = parent.portals
+            portalNodes.childNodes.forEach { $0.removeFromParentNode() }
+            for portal in parent.portals {
+                let position = portal.exit.pointInside(distance: 0.20)
+                let marker = SCNNode(geometry: SCNSphere(radius: 0.13))
+                marker.name = portal.id.uuidString
+                marker.position = SCNVector3(position.x, position.y + 0.95, position.z)
+                marker.categoryBitMask = 8
+                marker.geometry?.firstMaterial?.diffuse.contents = UIColor.systemCyan
+                marker.geometry?.firstMaterial?.lightingModel = .constant
+                let caption = SCNText(string: "Enter \(portal.destination.name)", extrusionDepth: 0)
+                caption.font = .systemFont(ofSize: 0.16, weight: .semibold)
+                caption.firstMaterial?.diffuse.contents = UIColor.systemCyan
+                caption.firstMaterial?.lightingModel = .constant
+                let text = SCNNode(geometry: caption)
+                text.position.y = 0.20
+                text.categoryBitMask = 8
+                text.constraints = [SCNBillboardConstraint()]
+                marker.addChildNode(text)
+                portalNodes.addChildNode(marker)
+            }
+        }
         @objc func tap(_ gesture: UITapGestureRecognizer) {
             guard let view else { return }
             let point = gesture.location(in: view)
-            let hits = view.hitTest(point, options: [.categoryBitMask: parent.placing ? 3 : 7, .backFaceCulling: false, .searchMode: SCNHitTestSearchMode.all.rawValue])
+            let hits = view.hitTest(point, options: [.categoryBitMask: parent.placing ? 3 : 15, .backFaceCulling: false, .searchMode: SCNHitTestSearchMode.all.rawValue])
 
             if !parent.placing {
-                for hit in hits where hit.node.categoryBitMask == 4 {
+                for hit in hits where hit.node.categoryBitMask == 4 || hit.node.categoryBitMask == 8 {
                     var node: SCNNode? = hit.node
                     while let candidate = node {
-                        if let device = parent.devices.first(where: { $0.id.uuidString == candidate.name }) { parent.onSelect(device); return }
+                        if hit.node.categoryBitMask == 4,
+                           let device = parent.devices.first(where: { $0.id.uuidString == candidate.name }) {
+                            parent.onSelect(device)
+                            return
+                        }
+                        if hit.node.categoryBitMask == 8,
+                           let portal = parent.portals.first(where: { $0.id.uuidString == candidate.name }) {
+                            parent.onEnter(portal)
+                            return
+                        }
                         node = candidate.parent
                     }
                 }
             }
-            guard let hit = hits.first(where: { $0.node.categoryBitMask != 4 }) else { return }
+            guard let hit = hits.first(where: { $0.node.categoryBitMask == 1 || $0.node.categoryBitMask == 2 }) else { return }
             if parent.placing {
                 let position = hit.worldCoordinates
                 let normal = hit.worldNormal
@@ -346,7 +428,9 @@ struct EquipmentCard: Equatable {
 
     func geometry() -> SCNPlane {
         let size = CGSize(width: 384, height: 176)
-        let image = UIGraphicsImageRenderer(size: size).image { _ in
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
             let background = alarm ? UIColor(red: 0.46, green: 0.04, blue: 0.10, alpha: 0.97)
                 : UIColor(red: 0.07, green: 0.11, blue: 0.17, alpha: 0.97)
             background.setFill()

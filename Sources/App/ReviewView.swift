@@ -19,6 +19,9 @@ struct ReviewView: View {
     @State private var busy = false
     @State private var exploring = false
     @State private var sharing: ShareItems?
+    @State private var pendingMove: RoomHomeMove?
+
+    private struct RoomHomeMove { let homeID: UUID? }
     init(captured: CapturedRoom, library: LibraryModel, homeID: UUID? = nil) {
         self.captured = captured; self.library = library; scanHomeID = homeID
         _name = State(initialValue: "Room \(Date().formatted(date: .abbreviated, time: .omitted))")
@@ -108,9 +111,16 @@ struct ReviewView: View {
         }
         .onDisappear { cleanupPreview() }
         .fullScreenCover(isPresented: $exploring) {
-            if let saved { RoomExplorer(room: saved, url: library.store.modelURL(for: saved)) }
+            if let saved { RoomTour(room: saved, library: library) }
         }
         .sheet(item: $sharing) { ShareSheet(urls: $0.urls, onError: { error = $0 }) }
+        .confirmationDialog("Move room and remove its doorway links?", isPresented: Binding(
+            get: { pendingMove != nil }, set: { if !$0 { pendingMove = nil } }
+        ), titleVisibility: .visible, presenting: pendingMove) { move in
+            if let saved {
+                Button("Move room", role: .destructive) { assign(saved, to: move.homeID) }
+            }
+        }
         .alert("Unable to complete action", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK", role: .cancel) { error = nil }
             if modelURL == nil { Button("Retry preview") { Task { await preparePreview() } } }
@@ -118,9 +128,18 @@ struct ReviewView: View {
     }
     private func homeSelection(for room: SavedRoom) -> Binding<UUID?> {
         Binding(get: { library.catalog.homeID(for: room.id) }, set: { homeID in
-            do { try library.assign(room, to: homeID) }
-            catch { self.error = error.localizedDescription }
+            guard homeID != library.catalog.homeID(for: room.id) else { return }
+            if library.catalog.connections(for: room.id).isEmpty {
+                assign(room, to: homeID)
+            } else {
+                pendingMove = RoomHomeMove(homeID: homeID)
+            }
         })
+    }
+
+    private func assign(_ room: SavedRoom, to homeID: UUID?) {
+        do { try library.assign(room, to: homeID) }
+        catch { self.error = error.localizedDescription }
     }
 
     @MainActor private func preparePreview() async {
@@ -173,8 +192,15 @@ struct ReviewView: View {
 }
 
 struct ModelViewer: UIViewRepresentable {
-    let url: URL
+    let loadScene: () throws -> SCNScene
     let onError: (String) -> Void
+    init(url: URL, onError: @escaping (String) -> Void) {
+        self.init(loadScene: { try SCNScene(url: url) }, onError: onError)
+    }
+    init(loadScene: @escaping () throws -> SCNScene, onError: @escaping (String) -> Void) {
+        self.loadScene = loadScene
+        self.onError = onError
+    }
     func makeUIView(context: Context) -> SCNView {
         let view = SCNView()
         view.backgroundColor = .secondarySystemBackground
@@ -182,7 +208,7 @@ struct ModelViewer: UIViewRepresentable {
         view.autoenablesDefaultLighting = true
         view.defaultCameraController.interactionMode = .orbitTurntable
         do {
-            let scene = try SCNScene(url: url)
+            let scene = try loadScene()
             view.scene = scene
             let bounds = scene.rootNode.boundingBox
             let centre = SCNVector3((bounds.min.x + bounds.max.x) / 2, (bounds.min.y + bounds.max.y) / 2, (bounds.min.z + bounds.max.z) / 2)

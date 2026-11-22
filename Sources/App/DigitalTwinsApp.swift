@@ -123,11 +123,21 @@ struct LibraryView: View {
         } message: { Text(library.error ?? "") }
     }
     private func createSample(in homeID: UUID?) {
+        guard !creatingSample else { return }
         creatingSample = true
         Task { @MainActor in
             defer { creatingSample = false }
             do {
-                let room = try await SampleRoom.create(in: library.store)
+                var name = SampleRoom.defaultName
+                if let homeID {
+                    let usedNames = Set(library.rooms(in: homeID).map(\.name))
+                    var number = 2
+                    while usedNames.contains(name) {
+                        name = "Sample room \(number) · simulated"
+                        number += 1
+                    }
+                }
+                let room = try await SampleRoom.create(in: library.store, name: name)
                 if let homeID { try library.assign(room, to: homeID) }
             } catch { library.error = error.localizedDescription }
             library.reload()
@@ -194,15 +204,33 @@ private struct HomeRoomsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var renaming = false
     @State private var confirmingDeletion = false
+    @State private var linking = false
+    @State private var showingLayout = false
+    @State private var linkToRemove: UUID?
 
     private var home: SavedHome? { library.catalog.homes.first { $0.id == homeID } }
     private var rooms: [SavedRoom] { library.rooms(in: homeID) }
+    private var links: [RoomConnection] { library.catalog.connections(in: homeID) }
 
     var body: some View {
         List {
             Section("Rooms") {
                 if rooms.isEmpty { Text("Scan a room or add a sample to get started.").foregroundStyle(.secondary) }
                 ForEach(rooms) { room in RoomRow(room: room, library: library) }
+            }
+            if rooms.count >= 2 {
+                Section("Connections") {
+                    Button("Link rooms", systemImage: "link") { linking = true }
+                    if !links.isEmpty {
+                        Button("View 3D layout", systemImage: "cube.transparent") { showingLayout = true }
+                    }
+                    ForEach(links) { link in
+                        Label("\(roomName(link.first.roomID)) ↔ \(roomName(link.second.roomID))", systemImage: "door.left.hand.open")
+                            .swipeActions {
+                                Button("Unlink", role: .destructive) { linkToRemove = link.id }
+                            }
+                    }
+                }
             }
         }
         .navigationTitle(home?.name ?? "Home")
@@ -222,6 +250,20 @@ private struct HomeRoomsView: View {
         .sheet(isPresented: $renaming) {
             if let home { HomeEditor(library: library, home: home) }
         }
+        .sheet(isPresented: $linking) { RoomLinkEditor(library: library, homeID: homeID) }
+        .fullScreenCover(isPresented: $showingLayout) {
+            if let first = links.first {
+                HomeLayoutView(rooms: rooms, links: links, store: library.store, rootID: first.first.roomID)
+            }
+        }
+        .confirmationDialog("Remove this doorway link?", isPresented: Binding(
+            get: { linkToRemove != nil }, set: { if !$0 { linkToRemove = nil } }
+        ), titleVisibility: .visible, presenting: linkToRemove) { id in
+            Button("Remove link", role: .destructive) {
+                do { try library.changeCatalog { $0.unlink(id: id) } }
+                catch { library.error = error.localizedDescription }
+            }
+        }
         .confirmationDialog("Delete this empty home?", isPresented: $confirmingDeletion, titleVisibility: .visible) {
             Button("Delete home", role: .destructive) {
                 do {
@@ -231,6 +273,8 @@ private struct HomeRoomsView: View {
             }
         }
     }
+
+    private func roomName(_ id: UUID) -> String { rooms.first { $0.id == id }?.name ?? "Room" }
 }
 
 private struct HomeEditor: View {
