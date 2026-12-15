@@ -18,6 +18,33 @@ final class EquipmentTests: XCTestCase {
         let other = try await reopened.devices(roomID: UUID())
         XCTAssertTrue(other.isEmpty)
     }
+    func testScanSensorsSaveTogetherAndCanBeRetried() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("equipment.sqlite")
+        let store = try EquipmentStore(url: url)
+        let roomID = UUID()
+        var a = Equipment(roomID: roomID, name: "Thermometer A", position: .init(x: 1, y: 1, z: 0))
+        a.surfaceNormal = .init(x: 0, y: 0, z: 1)
+        let b = Equipment(roomID: roomID, name: "Thermometer B", position: .init(x: 2, y: 1, z: 0))
+        var invalidB = b
+        invalidB.name = ""
+
+        do {
+            try await store.save([a, invalidB])
+            XCTFail("An invalid sensor must fail the entire save.")
+        } catch let error as EquipmentError {
+            XCTAssertEqual(error.localizedDescription, "Enter an equipment name.")
+        }
+        let afterFailure = try await store.devices(roomID: roomID)
+        XCTAssertTrue(afterFailure.isEmpty)
+
+        try await store.save([a, b])
+        try await store.save([a, b])
+        let reopened = try EquipmentStore(url: url)
+        let devices = try await reopened.devices(roomID: roomID)
+        XCTAssertEqual(devices.sorted { $0.name < $1.name }, [a, b])
+    }
     func testReadingCacheDeduplicatesAndDeleteCascades() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -66,6 +66,16 @@ public actor EquipmentStore {
         let value = try device.validated()
         try execute("INSERT INTO devices(id,room_id,json) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET room_id=excluded.room_id,json=excluded.json", [value.id.uuidString, value.roomID.uuidString, try json(value)])
     }
+    public func save(_ devices: [Equipment]) throws {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            for device in devices { try save(device) }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
     public func delete(id: UUID) throws { try execute("DELETE FROM devices WHERE id=?", [id.uuidString]) }
     public func cache(_ readings: [TelemetryReading], for deviceID: UUID) throws {
         guard readings.allSatisfy({ $0.deviceID == deviceID && $0.value.isFinite && $0.timestamp.isFinite }) else { throw EquipmentError.invalid("Invalid device readings.") }

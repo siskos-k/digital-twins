@@ -1,7 +1,6 @@
 import SwiftUI
 import RoomPlan
 import RoomTwinCore
-import AVFoundation
 import Security
 
 @main
@@ -61,6 +60,7 @@ final class LibraryModel: ObservableObject {
 private struct ScanDestination: Identifiable {
     let id = UUID()
     let homeID: UUID?
+    var sampleURL: URL?
 }
 
 struct LibraryView: View {
@@ -70,7 +70,6 @@ struct LibraryView: View {
     @State private var creatingSample = false
     @State private var scanning: ScanDestination?
     @State private var creatingHome = false
-    @State private var requestingPermission = false
     private let supported = RoomCaptureSession.isSupported
     var body: some View {
         NavigationStack {
@@ -79,7 +78,7 @@ struct LibraryView: View {
                     ForEach(library.catalog.homes) { home in
                         NavigationLink {
                             HomeRoomsView(homeID: home.id, library: library, supported: supported,
-                                          requestingPermission: requestingPermission, creatingSample: creatingSample,
+                                          creatingSample: creatingSample,
                                           scan: { requestScan(in: home.id) }, addSample: { createSample(in: home.id) })
                         } label: {
                             Label(home.name, systemImage: "house")
@@ -102,23 +101,25 @@ struct LibraryView: View {
                         Button(creatingSample ? "Creating sample…" : "Add sample room", systemImage: "cube") {
                             createSample(in: nil)
                         }.disabled(creatingSample)
+#if DEBUG
+                        if ProcessInfo.processInfo.arguments.contains("-uiTestScanReview"), let url = SampleRoom.modelURL {
+                            Button("Review sample scan") { scanning = ScanDestination(homeID: nil, sampleURL: url) }
+                        }
+#endif
                         Button("MQTT Settings", systemImage: "sensor") { mqttSettings = true }
                     } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("Room options").accessibilityIdentifier("roomOptions")
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                ScanRoomButton(supported: supported, requestingPermission: requestingPermission) { requestScan(in: nil) }
+                ScanRoomButton(supported: supported) { requestScan(in: nil) }
             }
         }
         .fullScreenCover(item: $scanning, onDismiss: library.reload) {
-            ScanFlow(library: library, homeID: $0.homeID)
+            ScanFlow(library: library, homeID: $0.homeID, sampleURL: $0.sampleURL)
         }
         .sheet(isPresented: $mqttSettings) { MQTTSettingsView(session: mqtt) }
         .sheet(isPresented: $creatingHome) { HomeEditor(library: library) }
         .alert("Unable to continue", isPresented: Binding(get: { library.error != nil }, set: { if !$0 { library.error = nil } })) {
-            if AVCaptureDevice.authorizationStatus(for: .video) == .denied {
-                Button("Open Settings") { if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) } }
-            }
             Button("OK", role: .cancel) { library.error = nil }
         } message: { Text(library.error ?? "") }
     }
@@ -144,14 +145,8 @@ struct LibraryView: View {
         }
     }
     private func requestScan(in homeID: UUID?) {
-        guard supported, !requestingPermission else { return }
-        requestingPermission = true
-        Task { @MainActor in
-            let allowed = await AVCaptureDevice.requestAccess(for: .video)
-            requestingPermission = false
-            if allowed { scanning = ScanDestination(homeID: homeID) }
-            else { library.error = "Camera access is required to scan a room. Enable it in Settings, then try again." }
-        }
+        guard supported else { return }
+        scanning = ScanDestination(homeID: homeID)
     }
 }
 
@@ -176,18 +171,17 @@ private struct RoomRow: View {
 
 private struct ScanRoomButton: View {
     let supported: Bool
-    let requestingPermission: Bool
     let scan: () -> Void
 
     var body: some View {
         VStack(spacing: 12) {
             if !supported { Text("Scanning requires a LiDAR-equipped iPhone.").font(.footnote).foregroundStyle(.secondary) }
             Button(action: scan) {
-                Label(requestingPermission ? "Requesting camera access…" : "Scan a room", systemImage: "viewfinder")
+                Label("Scan a room", systemImage: "viewfinder")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent).controlSize(.large)
-            .disabled(!supported || requestingPermission)
+            .disabled(!supported)
         }
         .padding().background(.bar)
     }
@@ -197,7 +191,6 @@ private struct HomeRoomsView: View {
     let homeID: UUID
     @ObservedObject var library: LibraryModel
     let supported: Bool
-    let requestingPermission: Bool
     let creatingSample: Bool
     let scan: () -> Void
     let addSample: () -> Void
@@ -250,7 +243,7 @@ private struct HomeRoomsView: View {
                 .accessibilityLabel("Home options").accessibilityIdentifier("homeOptions")
         }
         .safeAreaInset(edge: .bottom) {
-            ScanRoomButton(supported: supported, requestingPermission: requestingPermission, scan: scan)
+            ScanRoomButton(supported: supported, scan: scan)
         }
         .sheet(isPresented: $renaming) {
             if let home { HomeEditor(library: library, home: home) }
