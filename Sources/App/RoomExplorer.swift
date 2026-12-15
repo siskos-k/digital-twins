@@ -1,5 +1,6 @@
 import SwiftUI
 import SceneKit
+import RoomPlan
 import simd
 import RoomTwinCore
 import UIKit
@@ -17,6 +18,7 @@ struct RoomExplorer: View {
     @State private var furnishedURL: URL?
     @State private var furnishing = false
     @State private var furnishingError: String?
+    @State private var placementFloor: EquipmentPlacementFloor?
     @State private var mode: ExploreMode
     @State private var placing = false
     @State private var moving: Equipment?
@@ -49,6 +51,7 @@ struct RoomExplorer: View {
                 }
                 TimelineView(.periodic(from: .now, by: 5)) { context in
                     ExplorerSurface(url: appearance == .furnished ? furnishedURL ?? url : url, mode: mode, appearance: appearance,
+                        placementFloor: placementFloor,
                         placing: placing, devices: inventory.devices, latestReadings: inventory.latestReadings, now: context.date, reset: reset,
                         entry: entry, portals: portals, onEnter: onEnter,
                         onPlace: { position, normal in
@@ -99,6 +102,7 @@ struct RoomExplorer: View {
                 defer { furnishing = false }
                 do {
                     let json = try Data(contentsOf: url.deletingLastPathComponent().appendingPathComponent("room.json"))
+                    placementFloor = EquipmentPlacementFloor(roomJSON: json)
                     furnishedURL = try await FurnishedRoomRenderer.shared.model(json: json)
                 } catch { furnishingError = "Showing scan geometry. Furniture unavailable: \(error.localizedDescription)" }
             }
@@ -125,6 +129,7 @@ struct ExplorerSurface: UIViewRepresentable {
     let url: URL
     let mode: ExploreMode
     let appearance: RoomAppearance
+    let placementFloor: EquipmentPlacementFloor?
     let placing: Bool
     let devices: [Equipment]
     let latestReadings: [UUID: [TelemetryReading]]
@@ -249,7 +254,7 @@ struct ExplorerSurface: UIViewRepresentable {
                     let category = device.kind == .airConditioner ? "ac" : device.kind == .light ? "light" : "sensor"
                     let model = FurnitureGeometry.make(category)
                     if device.kind == .airConditioner { model.scale = SCNVector3(0.9, 0.9, 0.9) }
-                    model.position.z = 0.08
+                    model.position.z = max(0.08, -model.boundingBox.min.z * model.scale.z)
                     marker.addChildNode(model)
                     if let normal = device.surfaceNormal {
                         let vector = SIMD3<Float>(normal.x, normal.y, normal.z)
@@ -258,7 +263,7 @@ struct ExplorerSurface: UIViewRepresentable {
                         }
                     }
                 }
-                let beacon = SCNNode(geometry: SCNSphere(radius: parent.appearance == .furnished ? 0.035 : 0.13))
+                let beacon = SCNNode(geometry: SCNSphere(radius: parent.appearance == .furnished ? 0.035 : CGFloat(EquipmentSurfacePlacement.markerRadius)))
                 beacon.position = parent.appearance == .furnished ? SCNVector3(0, 0.2, 0.18) : SCNVector3Zero
                 beacon.geometry?.firstMaterial?.diffuse.contents = UIColor.systemOrange
                 beacon.geometry?.firstMaterial?.emission.contents = UIColor.systemOrange.withAlphaComponent(0.4)
@@ -346,9 +351,20 @@ struct ExplorerSurface: UIViewRepresentable {
             }
             guard let hit = hits.first(where: { $0.node.categoryBitMask == 1 || $0.node.categoryBitMask == 2 }) else { return }
             if parent.placing {
-                let position = hit.worldCoordinates
-                let normal = hit.worldNormal
-                parent.onPlace(RoomPosition(x: position.x + normal.x * 0.08, y: position.y + normal.y * 0.08, z: position.z + normal.z * 0.08), RoomPosition(x: normal.x, y: normal.y, z: normal.z))
+                guard let placementFloor = parent.placementFloor else {
+                    parent.onError("This scan has no usable floor outline. Scan the room again to place equipment.")
+                    return
+                }
+                let eye = view.pointOfView?.presentation.simdWorldPosition ?? camera.simdWorldPosition
+                guard let placement = EquipmentSurfacePlacement.make(from: hit, hits: hits, cameraPosition: eye, contains: { point in
+                    point.y >= self.minimum.y + EquipmentSurfacePlacement.markerRadius &&
+                    point.y <= self.maximum.y - EquipmentSurfacePlacement.markerRadius &&
+                    placementFloor.contains(SIMD2(point.x, point.z), minimum: self.minimum, maximum: self.maximum)
+                }) else {
+                    parent.onError("Choose a surface farther inside the room.")
+                    return
+                }
+                parent.onPlace(placement.position, placement.normal)
             } else if parent.mode == .walk {
                 guard hit.node.name == "navigation-floor" || (hit.worldNormal.y > 0.7 && abs(hit.worldCoordinates.y - minimum.y) < 0.15) else { return }
                 let target = SCNVector3(hit.worldCoordinates.x, camera.position.y, hit.worldCoordinates.z)
@@ -389,6 +405,124 @@ struct ExplorerSurface: UIViewRepresentable {
             camera.eulerAngles = SCNVector3(pitch, yaw, 0)
             gesture.setTranslation(.zero, in: view)
         }
+    }
+}
+
+enum EquipmentPlacementFloor {
+    case footprint([[SIMD2<Float>]])
+    case sample
+
+    init?(captured: CapturedRoom) {
+        let polygons = captured.floors.compactMap { floor -> [SIMD2<Float>]? in
+            let corners = floor.polygonCorners.map { corner in
+                let point = floor.transform * SIMD4(corner, 1)
+                return SIMD2(point.x, point.z)
+            }
+            guard corners.count >= 3, corners.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
+            let doubledArea = corners.indices.reduce(Float.zero) { sum, index in
+                let a = corners[index], b = corners[(index + 1) % corners.count]
+                return sum + a.x * b.y - a.y * b.x
+            }
+            return abs(doubledArea) > 0.01 ? corners : nil
+        }
+        guard !polygons.isEmpty else { return nil }
+        self = .footprint(polygons)
+    }
+
+    init?(roomJSON: Data) {
+        if let room = try? JSONDecoder().decode(CapturedRoom.self, from: roomJSON) {
+            self.init(captured: room)
+        } else if let metadata = try? JSONSerialization.jsonObject(with: roomJSON) as? [String: Any],
+                  metadata["source"] as? String == "simulated" {
+            self = .sample
+        } else {
+            return nil
+        }
+    }
+
+    func contains(_ point: SIMD2<Float>, minimum: SCNVector3 = SCNVector3Zero, maximum: SCNVector3 = SCNVector3Zero) -> Bool {
+        let clearance = EquipmentSurfacePlacement.markerRadius
+        switch self {
+        case .sample:
+            return point.x >= minimum.x + clearance && point.x <= maximum.x - clearance &&
+                   point.y >= minimum.z + clearance && point.y <= maximum.z - clearance
+        case .footprint(let polygons):
+            return polygons.contains { polygon in
+                var inside = false
+                for index in polygon.indices {
+                    let start = polygon[index], end = polygon[(index + 1) % polygon.count]
+                    let edge = end - start
+                    let lengthSquared = simd_length_squared(edge)
+                    if lengthSquared > 0 {
+                        let along = min(1, max(0, simd_dot(point - start, edge) / lengthSquared))
+                        if simd_distance_squared(point, start + along * edge) < clearance * clearance { return false }
+                    }
+                    if (start.y > point.y) != (end.y > point.y),
+                       point.x < start.x + (point.y - start.y) * edge.x / edge.y {
+                        inside.toggle()
+                    }
+                }
+                return inside
+            }
+        }
+    }
+}
+
+enum EquipmentSurfacePlacement {
+    static let markerRadius: Float = 0.13
+
+    static func make(from hit: SCNHitTestResult, hits: [SCNHitTestResult], cameraPosition: SIMD3<Float>,
+                     contains: (SIMD3<Float>) -> Bool)
+        -> (position: RoomPosition, normal: RoomPosition)? {
+        let surfaces = hits.lazy.filter { $0.node === hit.node }.map {
+            SIMD3($0.worldCoordinates.x, $0.worldCoordinates.y, $0.worldCoordinates.z)
+        }
+        return make(point: SIMD3(hit.worldCoordinates.x, hit.worldCoordinates.y, hit.worldCoordinates.z),
+                    surfaceNormal: SIMD3(hit.worldNormal.x, hit.worldNormal.y, hit.worldNormal.z),
+                    otherFaces: Array(surfaces), cameraPosition: cameraPosition, contains: contains,
+                    estimatedDepth: { normal in
+                        let local = hit.node.convertVector(SCNVector3(normal.x, normal.y, normal.z), from: nil)
+                        return depthThroughBounds(from: hit.localCoordinates, along: local, bounds: hit.node.boundingBox)
+                    })
+    }
+
+    static func make(point: SIMD3<Float>, surfaceNormal: SIMD3<Float>, otherFaces: [SIMD3<Float>],
+                     cameraPosition: SIMD3<Float>, contains: (SIMD3<Float>) -> Bool,
+                     estimatedDepth: (SIMD3<Float>) -> Float = { _ in 0 })
+        -> (position: RoomPosition, normal: RoomPosition)? {
+        let length = simd_length(surfaceNormal)
+        guard length.isFinite, length > 0 else { return nil }
+        var facing = surfaceNormal / length
+        if simd_dot(cameraPosition - point, facing) < 0 { facing = -facing }
+
+        for normal in [facing, -facing] {
+            let depth: Float
+            if abs(normal.y) < 0.35 {
+                let backFace = otherFaces.lazy.map { simd_dot($0 - point, normal) }
+                    .filter { $0 > 0.005 && $0 <= 0.75 }.min() ?? 0
+                depth = max(backFace, estimatedDepth(normal))
+            } else {
+                depth = 0
+            }
+            let position = point + normal * (depth + markerRadius + 0.02)
+            guard contains(position) else { continue }
+            return (RoomPosition(x: position.x, y: position.y, z: position.z),
+                    RoomPosition(x: normal.x, y: normal.y, z: normal.z))
+        }
+        return nil
+    }
+
+    private static func depthThroughBounds(from point: SCNVector3, along direction: SCNVector3,
+                                           bounds: (min: SCNVector3, max: SCNVector3)) -> Float {
+        // A shallow-angle tap may miss the opposite face. Use the mesh bounds for typical wall depths.
+        let axes = [(point.x, direction.x, bounds.min.x, bounds.max.x),
+                    (point.y, direction.y, bounds.min.y, bounds.max.y),
+                    (point.z, direction.z, bounds.min.z, bounds.max.z)]
+        let depth = axes.compactMap { coordinate, component, minimum, maximum -> Float? in
+            guard abs(component) > 0.001 else { return nil }
+            return (component > 0 ? maximum - coordinate : minimum - coordinate) / component
+        }.min() ?? 0
+        return (0...0.75).contains(depth) ? depth : 0
     }
 }
 

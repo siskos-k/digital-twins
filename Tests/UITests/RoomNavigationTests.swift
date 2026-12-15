@@ -1,6 +1,73 @@
 import XCTest
 
 final class RoomNavigationTests: XCTestCase {
+    func testScanReviewPlacesAndPersistsTwoNamedSensors() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiTestScanReview"]
+        app.launch()
+
+        app.buttons["roomOptions"].tap()
+        app.buttons["Review sample scan"].tap()
+        XCTAssertTrue(app.navigationBars["Scan setup"].waitForExistence(timeout: 5))
+        let names = ["Thermometer A", "Thermometer B"]
+        for name in names {
+            let sensor = app.switches[name]
+            XCTAssertTrue(sensor.waitForExistence(timeout: 5))
+            XCTAssertEqual(sensor.value as? String, "0")
+            sensor.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+            XCTAssertEqual(sensor.value as? String, "1")
+        }
+        app.buttons["Start scan"].tap()
+        XCTAssertTrue(app.navigationBars["Review room"].waitForExistence(timeout: 10))
+        let nameField = app.textFields["Room name"]
+        XCTAssertTrue(nameField.waitForExistence(timeout: 5))
+        if !nameField.isHittable { app.swipeUp() }
+        let previousName = try XCTUnwrap(nameField.value as? String)
+        nameField.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        let roomName = "Sensor review " + UUID().uuidString.prefix(6)
+        nameField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previousName.count) + roomName + "\n")
+
+        let addSensor = app.buttons["Add sensor"]
+        XCTAssertTrue(addSensor.waitForExistence(timeout: 5))
+        if !addSensor.isHittable { app.swipeUp() }
+        addSensor.tap()
+        app.buttons["Thermometer A"].tap()
+        XCTAssertTrue(app.navigationBars["Place Thermometer A"].waitForExistence(timeout: 5))
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(addSensor.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Thermometer A"].exists)
+
+        for (index, name) in names.enumerated() {
+            let place = app.buttons["Place \(name)"]
+            XCTAssertTrue(place.waitForExistence(timeout: 5))
+            if !place.isHittable { app.swipeUp() }
+            place.tap()
+            XCTAssertTrue(app.navigationBars["Place \(name)"].waitForExistence(timeout: 5))
+            let scene = app.otherElements["sensorPlacementScene"].firstMatch
+            XCTAssertTrue(scene.waitForExistence(timeout: 5))
+            let x = index == 0 ? 0.48 : 0.52
+            scene.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.60)).tap()
+            XCTAssertTrue(app.staticTexts[name].waitForExistence(timeout: 5))
+        }
+
+        let save = app.buttons["Save room"]
+        if !save.isHittable { app.swipeUp() }
+        save.tap()
+        XCTAssertTrue(app.staticTexts["Saved on this iPhone"].waitForExistence(timeout: 10))
+
+        app.terminate()
+        app.launchArguments = []
+        app.launch()
+        let savedRoom = app.staticTexts[String(roomName)].firstMatch
+        XCTAssertTrue(savedRoom.waitForExistence(timeout: 10))
+        savedRoom.tap()
+        app.buttons["Explore room & equipment"].tap()
+        for name in names {
+            XCTAssertTrue(app.buttons[name].firstMatch.waitForExistence(timeout: 5))
+        }
+    }
+
     func testLinkTwoRoomsAndEnterFromTheDoorway() {
         let app = XCUIApplication()
         app.launch()

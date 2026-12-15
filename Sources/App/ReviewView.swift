@@ -5,7 +5,9 @@ import RoomTwinCore
 
 struct ReviewView: View {
     private let captured: CapturedRoom?
+    private let isSample: Bool
     private let scanHomeID: UUID?
+    private let selectedSensors: Set<ScanThermometer>
     @ObservedObject var library: LibraryModel
     @State private var saved: SavedRoom?
     @AppStorage("roomAppearance") private var appearance = RoomAppearance.furnished
@@ -20,16 +22,27 @@ struct ReviewView: View {
     @State private var exploring = false
     @State private var sharing: ShareItems?
     @State private var pendingMove: RoomHomeMove?
+    @State private var sensorToPlace: ScanThermometer?
+    @State private var sensorPlacements: [ScanThermometer: SensorPlacement] = [:]
+    @State private var roomAwaitingSensors: SavedRoom?
 
     private struct RoomHomeMove { let homeID: UUID? }
-    init(captured: CapturedRoom, library: LibraryModel, homeID: UUID? = nil) {
-        self.captured = captured; self.library = library; scanHomeID = homeID
+    init(captured: CapturedRoom, library: LibraryModel, homeID: UUID? = nil, selectedSensors: Set<ScanThermometer> = []) {
+        self.captured = captured; self.library = library; scanHomeID = homeID; isSample = false
+        self.selectedSensors = selectedSensors
         _name = State(initialValue: "Room \(Date().formatted(date: .abbreviated, time: .omitted))")
     }
     init(saved: SavedRoom, library: LibraryModel) {
-        captured = nil; scanHomeID = nil; self.library = library
+        captured = nil; scanHomeID = nil; self.library = library; isSample = false
+        selectedSensors = []
         _saved = State(initialValue: saved); _name = State(initialValue: saved.name)
         _modelURL = State(initialValue: library.store.modelURL(for: saved))
+    }
+    init(sampleURL: URL, library: LibraryModel, selectedSensors: Set<ScanThermometer>) {
+        captured = nil; scanHomeID = nil; self.library = library; isSample = true
+        self.selectedSensors = selectedSensors
+        _name = State(initialValue: SampleRoom.defaultName)
+        _modelURL = State(initialValue: sampleURL)
     }
     private var elements: [RoomElement] {
         if let saved { return saved.elements }
@@ -56,10 +69,14 @@ struct ReviewView: View {
                 }
                 Text("Drag to rotate · Pinch to zoom").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
                 if saved == nil {
-                    TextField("Room name", text: $name).textFieldStyle(.roundedBorder).disabled(busy)
+                    TextField("Room name", text: $name).textFieldStyle(.roundedBorder).disabled(busy || roomAwaitingSensors != nil)
+                    scanSensors
                     Button {
                         save()
-                    } label: { Label(busy ? "Saving…" : "Save room", systemImage: "tray.and.arrow.down").frame(maxWidth: .infinity) }
+                    } label: {
+                        Label(busy ? "Saving…" : roomAwaitingSensors == nil ? "Save room" : "Retry saving sensors",
+                              systemImage: "tray.and.arrow.down").frame(maxWidth: .infinity)
+                    }
                     .buttonStyle(.borderedProminent).controlSize(.large)
                     .disabled(busy || modelURL == nil || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } else if let saved {
@@ -105,6 +122,7 @@ struct ReviewView: View {
                 let json: Data
                 if let captured { json = try JSONEncoder().encode(captured) }
                 else if let saved { json = try Data(contentsOf: library.store.directory(for: saved).appendingPathComponent("room.json")) }
+                else if isSample { json = SampleRoom.metadata }
                 else { return }
                 furnishedURL = try await FurnishedRoomRenderer.shared.model(json: json)
             } catch { furnishingError = "Showing scan geometry. Furniture unavailable: \(error.localizedDescription)" }
@@ -114,6 +132,15 @@ struct ReviewView: View {
             if let saved { RoomTour(room: saved, library: library) }
         }
         .sheet(item: $sharing) { ShareSheet(urls: $0.urls, onError: { error = $0 }) }
+        .sheet(item: $sensorToPlace) { sensor in
+            if let modelURL {
+                PlaceScanSensor(sensor: sensor, url: modelURL,
+                                placementFloor: isSample ? .sample : captured.flatMap(EquipmentPlacementFloor.init(captured:))) { position, normal in
+                    sensorPlacements[sensor] = SensorPlacement(position: position, normal: normal)
+                    sensorToPlace = nil
+                }
+            }
+        }
         .confirmationDialog("Move room and remove its doorway links?", isPresented: Binding(
             get: { pendingMove != nil }, set: { if !$0 { pendingMove = nil } }
         ), titleVisibility: .visible, presenting: pendingMove) { move in
@@ -125,6 +152,42 @@ struct ReviewView: View {
             Button("OK", role: .cancel) { error = nil }
             if modelURL == nil { Button("Retry preview") { Task { await preparePreview() } } }
         } message: { Text(error ?? "") }
+    }
+    private var scanSensors: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            let unplaced = ScanThermometer.allCases.filter { selectedSensors.contains($0) && sensorPlacements[$0] == nil }
+            if !unplaced.isEmpty {
+                Text("Selected sensors").font(.headline)
+                ForEach(unplaced) { sensor in
+                    Button("Place \(sensor.rawValue)", systemImage: "thermometer.medium") { sensorToPlace = sensor }
+                        .buttonStyle(.bordered)
+                        .disabled(busy || modelURL == nil)
+                }
+                Text("Only sensors you place in the model are saved.").font(.footnote).foregroundStyle(.secondary)
+            }
+            Menu {
+                ForEach(ScanThermometer.allCases) { sensor in
+                    Button(sensor.rawValue) { sensorToPlace = sensor }
+                }
+            } label: {
+                Label("Add sensor", systemImage: "plus.circle").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(busy || modelURL == nil)
+            ForEach(ScanThermometer.allCases) { sensor in
+                if sensorPlacements[sensor] != nil {
+                    HStack {
+                        Label(sensor.rawValue, systemImage: "thermometer.medium")
+                        Spacer()
+                        Button(role: .destructive) { sensorPlacements.removeValue(forKey: sensor) } label: {
+                            Image(systemName: "xmark.circle")
+                        }
+                        .accessibilityLabel("Remove \(sensor.rawValue)")
+                        .disabled(busy)
+                    }
+                }
+            }
+        }
     }
     private func homeSelection(for room: SavedRoom) -> Binding<UUID?> {
         Binding(get: { library.catalog.homeID(for: room.id) }, set: { homeID in
@@ -162,23 +225,50 @@ struct ReviewView: View {
     private func cleanupPreview() {
         if let previewDirectory { try? FileManager.default.removeItem(at: previewDirectory) }
         previewDirectory = nil
-        if saved == nil { modelURL = nil }
+        if saved == nil && !isSample { modelURL = nil }
     }
     private func save() {
-        guard let captured, let modelURL, !busy else { return }
+        guard let modelURL, !busy else { return }
         busy = true
-        let store = library.store, roomName = name, roomElements = elements
+        let store = library.store, roomName = name, roomElements = elements, sample = isSample
+        let captured = self.captured
         Task { @MainActor in
             defer { busy = false }
             do {
-                let room = try await Task.detached(priority: .userInitiated) {
-                    let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                    let json = try encoder.encode(captured)
-                    return try store.save(name: roomName, elements: roomElements, capturedJSON: json) { destination in
-                        try FileManager.default.copyItem(at: modelURL, to: destination)
+                let equipmentStore = sensorPlacements.isEmpty ? nil : try LocalEquipmentDatabase.result.get()
+                let room: SavedRoom
+                if let roomAwaitingSensors {
+                    room = roomAwaitingSensors
+                } else {
+                    room = try await Task.detached(priority: .userInitiated) {
+                        let json: Data
+                        if let captured {
+                            let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                            json = try encoder.encode(captured)
+                        } else if sample {
+                            json = SampleRoom.metadata
+                        } else {
+                            throw StorageError.missingFile("room.json")
+                        }
+                        return try store.save(name: roomName, elements: roomElements, capturedJSON: json) { destination in
+                            try FileManager.default.copyItem(at: modelURL, to: destination)
+                        }
+                    }.value
+                    roomAwaitingSensors = room
+                }
+
+                if let equipmentStore {
+                    let devices = sensorPlacements.map { sensor, placement in
+                        var device = Equipment(id: placement.id, roomID: room.id, name: sensor.rawValue,
+                                               kind: .environment, position: placement.position)
+                        device.surfaceNormal = placement.normal
+                        return device
                     }
-                }.value
+                    try await equipmentStore.save(devices)
+                }
                 saved = room
+                roomAwaitingSensors = nil
+                sensorPlacements.removeAll()
                 self.modelURL = store.modelURL(for: room)
                 cleanupPreview()
                 if let scanHomeID {
@@ -186,7 +276,66 @@ struct ReviewView: View {
                     catch { self.error = "Room saved in Unassigned rooms. \(error.localizedDescription)" }
                 }
                 library.reload()
-            } catch { self.error = "Could not save this room: \(error.localizedDescription). You can try again." }
+            } catch {
+                if roomAwaitingSensors != nil {
+                    library.reload()
+                    self.error = "The room was saved, but its sensors could not be saved: \(error.localizedDescription). You can retry without duplicating the room."
+                } else {
+                    self.error = "Could not save this room: \(error.localizedDescription). You can try again."
+                }
+            }
+        }
+    }
+}
+
+enum ScanThermometer: String, CaseIterable, Identifiable {
+    case a = "Thermometer A"
+    case b = "Thermometer B"
+    var id: Self { self }
+}
+
+private struct SensorPlacement {
+    let id = UUID()
+    let position: RoomPosition
+    let normal: RoomPosition
+}
+
+private struct PlaceScanSensor: View {
+    let sensor: ScanThermometer
+    let url: URL
+    let placementFloor: EquipmentPlacementFloor?
+    let onPlace: (RoomPosition, RoomPosition) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var placing = true
+    @State private var sceneError: String?
+    @State private var cameraReset = UUID()
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ExplorerSurface(url: url, mode: .orbit, appearance: .scan, placementFloor: placementFloor,
+                                placing: placing, devices: [], latestReadings: [:],
+                                now: .now, reset: cameraReset, entry: nil, portals: [], onEnter: { _ in },
+                                onPlace: onPlace, onSelect: { _ in }, onError: { sceneError = $0 })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityLabel("Sensor placement in 3D")
+                    .accessibilityIdentifier("sensorPlacementScene")
+                VStack(spacing: 8) {
+                    Text(sceneError ?? (placing ? "Tap a surface where the sensor is located." : "Drag to rotate. Pinch to zoom."))
+                        .font(.footnote).multilineTextAlignment(.center)
+                    Button(placing ? "Rotate model" : "Place sensor") {
+                        sceneError = nil
+                        placing.toggle()
+                    }
+                        .buttonStyle(.bordered)
+                }
+                .padding()
+                .frame(maxWidth: .infinity)
+                .background(.bar)
+            }
+            .navigationTitle("Place \(sensor.rawValue)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }
     }
 }

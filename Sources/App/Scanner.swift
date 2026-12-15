@@ -1,5 +1,6 @@
 import SwiftUI
 import RoomPlan
+import AVFoundation
 
 @MainActor
 final class ScannerModel: NSObject, ObservableObject, RoomCaptureViewDelegate, RoomCaptureSessionDelegate {
@@ -80,14 +81,39 @@ struct CaptureSurface: UIViewRepresentable {
 struct ScanFlow: View {
     @ObservedObject var library: LibraryModel
     let homeID: UUID?
+    let sampleURL: URL?
     @StateObject private var scanner = ScannerModel()
+    @State private var selectedSensors: Set<ScanThermometer> = []
+    @State private var started = false
+    @State private var requestingPermission = false
+    @State private var cameraDenied = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
+    @Environment(\.openURL) private var openURL
+
+    private var reviewing: Bool { scanner.result != nil || (started && sampleURL != nil) }
+
     var body: some View {
         NavigationStack {
             Group {
-                if let result = scanner.result {
-                    ReviewView(captured: result, library: library, homeID: homeID)
+                if !started {
+                    Form {
+                        Section {
+                            ForEach(ScanThermometer.allCases) { sensor in
+                                Toggle(sensor.rawValue, isOn: selection(for: sensor))
+                            }
+                        } header: {
+                            Text("Sensors in this room")
+                        } footer: {
+                            Text("Optional. Select the thermometers you want to place after scanning.")
+                        }
+                        Button("Start scan", action: startScan)
+                    }
+                    .disabled(requestingPermission)
+                } else if let sampleURL {
+                    ReviewView(sampleURL: sampleURL, library: library, selectedSensors: selectedSensors)
+                } else if let result = scanner.result {
+                    ReviewView(captured: result, library: library, homeID: homeID, selectedSensors: selectedSensors)
                 } else if let error = scanner.error {
                     ContentUnavailableView {
                         Label("Scan stopped", systemImage: "exclamationmark.triangle")
@@ -106,16 +132,45 @@ struct ScanFlow: View {
                         }
                 }
             }
-            .navigationTitle(scanner.result == nil ? "Scan one room" : "Review room")
+            .navigationTitle(!started ? "Scan setup" : reviewing ? "Review room" : "Scan one room")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(scanner.result == nil ? "Cancel" : "Close") { scanner.cancel(); dismiss() }
+                    Button(reviewing ? "Close" : "Cancel") { scanner.cancel(); dismiss() }.disabled(requestingPermission)
                 }
             }
             .onChange(of: phase) { _, value in
-                if value != .active && scanner.result == nil { scanner.fail("Scanning was interrupted. Start a new scan and keep the app open.") }
+                if started && sampleURL == nil && value != .active && scanner.result == nil {
+                    scanner.fail("Scanning was interrupted. Start a new scan and keep the app open.")
+                }
             }
+            .alert("Camera access is required", isPresented: $cameraDenied) {
+                Button("Open Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                }
+                Button("OK", role: .cancel) {}
+            } message: { Text("Allow camera access in Settings and try again.") }
         }.interactiveDismissDisabled()
+    }
+
+    private func selection(for sensor: ScanThermometer) -> Binding<Bool> {
+        Binding(get: { selectedSensors.contains(sensor) }, set: { enabled in
+            if enabled { selectedSensors.insert(sensor) }
+            else { selectedSensors.remove(sensor) }
+        })
+    }
+
+    private func startScan() {
+        if sampleURL != nil {
+            started = true
+            return
+        }
+        requestingPermission = true
+        Task { @MainActor in
+            let allowed = await AVCaptureDevice.requestAccess(for: .video)
+            requestingPermission = false
+            if allowed { started = true }
+            else { cameraDenied = true }
+        }
     }
 }
